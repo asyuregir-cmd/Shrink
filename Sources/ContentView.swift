@@ -411,11 +411,11 @@ struct DropHint: View {
 }
 
 private final class QuickLookPreview: NSObject, QLPreviewPanelDataSource {
-    static let shared = QuickLookPreview()
-    private var items: [NSURL] = []
+    @MainActor static let shared = QuickLookPreview()
+    nonisolated(unsafe) private var items: [NSURL] = []
 
-    func toggle(_ urls: [URL]) {
-        let existing = urls.filter { FileManager.default.fileExists(atPath: $0.path) } as [NSURL]
+    @MainActor func toggle(_ urls: [URL]) {
+        let existing = urls.filter { FileManager.default.fileExists(atPath: $0.path) }.map { $0 as NSURL }
         guard !existing.isEmpty else { return }
         if QLPreviewPanel.sharedPreviewPanelExists(),
            let panel = QLPreviewPanel.shared(),

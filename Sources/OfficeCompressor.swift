@@ -135,7 +135,11 @@ enum OfficeCompressor {
         p.standardInput = FileHandle.nullDevice
         let outPipe = captureStdout ? Pipe() : nil
         let errPipe = Pipe()
-        p.standardOutput = outPipe ?? FileHandle.nullDevice
+        if let outPipe {
+            p.standardOutput = outPipe
+        } else {
+            p.standardOutput = FileHandle.nullDevice
+        }
         p.standardError = errPipe
 
         var errData = Data()

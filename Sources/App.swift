@@ -27,20 +27,20 @@ struct KucultApp: App {
 }
 
 private final class WindowCloseProxy: NSObject, NSWindowDelegate {
-    weak var upstream: NSWindowDelegate?
-    var shouldClose: (NSWindow) -> Bool = { _ in true }
+    nonisolated(unsafe) weak var upstream: NSWindowDelegate?
+    @MainActor var shouldClose: @MainActor (NSWindow) -> Bool = { _ in true }
 
-    @objc func windowShouldClose(_ sender: NSWindow) -> Bool {
+    @MainActor @objc func windowShouldClose(_ sender: NSWindow) -> Bool {
         guard shouldClose(sender) else { return false }
         return upstream?.windowShouldClose?(sender) ?? true
     }
 
-    override func responds(to aSelector: Selector!) -> Bool {
+    nonisolated override func responds(to aSelector: Selector!) -> Bool {
         if aSelector == #selector(WindowCloseProxy.windowShouldClose(_:)) { return true }
         return super.responds(to: aSelector) || (upstream?.responds(to: aSelector) ?? false)
     }
 
-    override func forwardingTarget(for aSelector: Selector!) -> Any? {
+    nonisolated override func forwardingTarget(for aSelector: Selector!) -> Any? {
         if aSelector == #selector(WindowCloseProxy.windowShouldClose(_:)) { return self }
         if let upstream, upstream.responds(to: aSelector) { return upstream }
         return super.forwardingTarget(for: aSelector)
@@ -48,9 +48,9 @@ private final class WindowCloseProxy: NSObject, NSWindowDelegate {
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
-    private var confirmedTerminate = false
-    private var windowProxies: [ObjectIdentifier: WindowCloseProxy] = [:]
-    private var mainWindowObserver: NSObjectProtocol?
+    @MainActor private var confirmedTerminate = false
+    @MainActor private var windowProxies: [ObjectIdentifier: WindowCloseProxy] = [:]
+    @MainActor private var mainWindowObserver: NSObjectProtocol?
 
     func application(_ sender: NSApplication, open urls: [URL]) {
         Task { @MainActor in Store.shared.add(urls) }
@@ -86,32 +86,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return alert.runModal() != .alertFirstButtonReturn
     }
 
+    @MainActor
     private func attachCloseGuard(to window: NSWindow) {
         guard !(window is NSPanel), !(window.delegate is WindowCloseProxy) else { return }
         let proxy = WindowCloseProxy()
         proxy.upstream = window.delegate
         proxy.shouldClose = { [weak self] _ in
-            MainActor.assumeIsolated {
-                guard let self else { return true }
-                let store = Store.shared
-                guard store.running else { return true }
-                guard self.confirmStopWhileRunning() else { return false }
-                self.confirmedTerminate = true
-                store.stop()
-                return true
-            }
+            guard let self else { return true }
+            let store = Store.shared
+            guard store.running else { return true }
+            guard self.confirmStopWhileRunning() else { return false }
+            self.confirmedTerminate = true
+            store.stop()
+            return true
         }
         window.delegate = proxy
         windowProxies[ObjectIdentifier(window)] = proxy
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        NSApp.windows.forEach { attachCloseGuard(to: $0) }
-        mainWindowObserver = NotificationCenter.default.addObserver(
-            forName: NSWindow.didBecomeMainNotification, object: nil, queue: .main
-        ) { [weak self] note in
-            if let window = note.object as? NSWindow {
-                self?.attachCloseGuard(to: window)
+        MainActor.assumeIsolated {
+            NSApp.windows.forEach { attachCloseGuard(to: $0) }
+            mainWindowObserver = NotificationCenter.default.addObserver(
+                forName: NSWindow.didBecomeMainNotification, object: nil, queue: .main
+            ) { [weak self] note in
+                if let window = note.object as? NSWindow {
+                    MainActor.assumeIsolated {
+                        self?.attachCloseGuard(to: window)
+                    }
+                }
             }
         }
 
