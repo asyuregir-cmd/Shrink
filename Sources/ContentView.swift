@@ -1,4 +1,5 @@
 import AppKit
+import Quartz
 import SwiftUI
 
 struct ContentView: View {
@@ -51,11 +52,26 @@ struct SettingsPanel: View {
                 })
     }
 
-    /// Listede dosyası bulunan türlerin bölümleri kendiliğinden açılır
-    private func openSectionsForListedKinds() {
-        for job in store.jobs {
+    private var imageTargetKBBinding: Binding<Int> {
+        Binding(get: { store.options.imageTargetKB },
+                set: { store.options.imageTargetKB = min(999_999, max(1, $0)) })
+    }
+
+    private var videoTargetMBBinding: Binding<Double> {
+        Binding(get: { store.options.videoTargetMB },
+                set: { store.options.videoTargetMB = min(99_999, max(0.1, $0)) })
+    }
+
+    private var pdfTargetMBBinding: Binding<Double> {
+        Binding(get: { store.options.pdfTargetMB },
+                set: { store.options.pdfTargetMB = min(9_999, max(0.1, $0)) })
+    }
+
+    /// Yalnızca yeni eklenen dosya türlerinin ayar bölümleri kendiliğinden açılır
+    private func openSections(for kinds: Set<Kind>) {
+        for kind in kinds {
             let key: String
-            switch job.kind {
+            switch kind {
             case .image: key = "foto"
             case .video: key = "video"
             case .pdf: key = "pdf"
@@ -74,8 +90,8 @@ struct SettingsPanel: View {
                     NSApp.windows.forEach { $0.makeFirstResponder(nil) }
                     proxy.scrollTo("ust", anchor: .top)
                 }
-                .onAppear(perform: openSectionsForListedKinds)
-                .onChange(of: store.jobs.count) { _, _ in openSectionsForListedKinds() }
+                .onAppear { openSections(for: Set(store.jobs.map(\.kind))) }
+                .onChange(of: store.addedKindsEvent.id) { _, _ in openSections(for: store.addedKindsEvent.kinds) }
         }
     }
 
@@ -122,7 +138,7 @@ struct SettingsPanel: View {
                     HStack {
                         Text("Hedef boyut")
                         Spacer()
-                        TextField("KB", value: $store.options.imageTargetKB, format: .number)
+                        TextField("KB", value: imageTargetKBBinding, format: .number)
                             .multilineTextAlignment(.trailing)
                             .frame(width: 70)
                         Text("KB").foregroundStyle(.secondary)
@@ -141,7 +157,6 @@ struct SettingsPanel: View {
                     Text("HEIC (en küçük)").tag(ImageFormat.heic)
                 }
                 Toggle("PNG renklerini azalt", isOn: $store.options.pngQuantize)
-                Toggle("Konum bilgisini sil", isOn: $store.options.stripLocation)
             } footer: {
                 if store.options.imageFormat == .same {
                     Text("PNG ekran görüntülerinde JPEG seçmek çok daha fazla küçültür.")
@@ -150,7 +165,8 @@ struct SettingsPanel: View {
             }
 
             FoldSection("Video", systemImage: "film", key: "video") {
-                Picker("Çözünürlük", selection: $store.options.videoMaxShort) {
+                Picker(store.options.videoMode == .targetSize ? "En yüksek çözünürlük" : "Çözünürlük",
+                       selection: $store.options.videoMaxShort) {
                     Text("Değiştirme").tag(0)
                     Text("4K (2160p)").tag(2160)
                     Text("1080p").tag(1080)
@@ -173,11 +189,12 @@ struct SettingsPanel: View {
                         ForEach(VideoQualityStep.allCases) { Text($0.title).tag($0) }
                     }
                     .pickerStyle(.segmented)
+                    Toggle("60 fps'yi 30 fps'ye indir", isOn: $store.options.videoCap30)
                 } else {
                     HStack {
                         Text("Hedef boyut")
                         Spacer()
-                        TextField("MB", value: $store.options.videoTargetMB, format: .number.precision(.fractionLength(0...1)))
+                        TextField("MB", value: videoTargetMBBinding, format: .number.precision(.fractionLength(0...1)))
                             .multilineTextAlignment(.trailing)
                             .frame(width: 70)
                         Text("MB").foregroundStyle(.secondary)
@@ -190,7 +207,6 @@ struct SettingsPanel: View {
                         .fixedSize()
                     }
                 }
-                Toggle("60 fps'yi 30 fps'ye indir", isOn: $store.options.videoCap30)
                 Picker("Ses kalitesi", selection: $store.options.videoAudioKbps) {
                     Text("96 kbps").tag(96)
                     Text("128 kbps").tag(128)
@@ -198,9 +214,10 @@ struct SettingsPanel: View {
                     Text("192 kbps").tag(192)
                 }
             } footer: {
+                let locText = store.options.stripLocation ? "konum bilgisi silinir" : "konum bilgisi korunur"
                 Text(store.options.videoMode == .targetSize
-                     ? "Her video bu boyuta sığacak şekilde sıkıştırılır."
-                     : "Videolar MP4 olarak kaydedilir. Tarih ve konum bilgisi korunur.")
+                     ? "Her video bu boyuta sığacak şekilde sıkıştırılır (60 fps otomatik 30 fps'ye iner). Tarih korunur, \(locText)."
+                     : "Videolar MP4 olarak kaydedilir. Tarih korunur, \(locText).")
                     .font(.caption).foregroundStyle(.tertiary)
             }
 
@@ -209,19 +226,22 @@ struct SettingsPanel: View {
                     Text("Akıllı").tag(PDFMode.smart)
                     Text("Sayfaları görüntüye çevir").tag(PDFMode.raster)
                 }
-                Picker("Görsel çözünürlüğü", selection: $store.options.pdfDPI) {
+                Picker(store.options.pdfUseTarget ? "En yüksek çözünürlük" : "Görsel çözünürlüğü",
+                       selection: $store.options.pdfDPI) {
                     Text("200 dpi (baskı)").tag(200)
                     Text("150 dpi").tag(150)
                     Text("110 dpi").tag(110)
                     Text("72 dpi (ekran)").tag(72)
                 }
-                PercentSlider(title: "Kalite", value: $store.options.pdfQuality, range: 0.3...0.9)
+                if !store.options.pdfUseTarget {
+                    PercentSlider(title: "Kalite", value: $store.options.pdfQuality, range: 0.3...0.9)
+                }
                 Toggle("Hedef boyuta indir", isOn: $store.options.pdfUseTarget)
                 if store.options.pdfUseTarget {
                     HStack {
                         Text("Hedef boyut")
                         Spacer()
-                        TextField("MB", value: $store.options.pdfTargetMB, format: .number.precision(.fractionLength(0...1)))
+                        TextField("MB", value: pdfTargetMBBinding, format: .number.precision(.fractionLength(0...1)))
                             .multilineTextAlignment(.trailing)
                             .frame(width: 70)
                         Text("MB").foregroundStyle(.secondary)
@@ -282,18 +302,20 @@ struct SettingsPanel: View {
                         Spacer()
                         Button("Seç…") { store.pickOutputFolder() }
                     }
+                    Toggle("Klasör yapısını koru", isOn: $store.options.keepFolderStructure)
                 case .replace:
                     Label("Orijinal dosyalar Çöp Sepeti'ne taşınır, gerekirse oradan geri alınabilir.",
                           systemImage: "trash")
                         .font(.callout)
                         .foregroundStyle(.orange)
                 }
+                Toggle("Konum bilgisini sil", isOn: $store.options.stripLocation)
             } header: {
                 Label("Kayıt yeri", systemImage: "folder")
                     .font(.headline)
                     .foregroundStyle(.primary)
             } footer: {
-                Text("Küçülmeyen dosyalara dokunulmaz.")
+                Text("Küçülmeyen dosyalara dokunulmaz. Konum silme fotoğraf ve videolara uygulanır.")
                     .font(.caption).foregroundStyle(.tertiary)
             }
         }
@@ -354,7 +376,7 @@ struct PercentSlider: View {
     var body: some View {
         HStack {
             Text(title)
-            Slider(value: $value, in: range)
+            Slider(value: $value, in: range, step: 0.05)
             Text("%\(Int((value * 100).rounded()))")
                 .monospacedDigit()
                 .foregroundStyle(.secondary)
@@ -388,16 +410,131 @@ struct DropHint: View {
     }
 }
 
+private final class QuickLookPreview: NSObject, QLPreviewPanelDataSource {
+    static let shared = QuickLookPreview()
+    private var items: [NSURL] = []
+
+    func toggle(_ urls: [URL]) {
+        let existing = urls.filter { FileManager.default.fileExists(atPath: $0.path) } as [NSURL]
+        guard !existing.isEmpty else { return }
+        if QLPreviewPanel.sharedPreviewPanelExists(),
+           let panel = QLPreviewPanel.shared(),
+           panel.isVisible,
+           items == existing {
+            panel.orderOut(nil)
+            return
+        }
+        items = existing
+        guard let panel = QLPreviewPanel.shared() else { return }
+        panel.dataSource = self
+        panel.currentPreviewItemIndex = 0
+        panel.reloadData()
+        panel.makeKeyAndOrderFront(nil)
+    }
+
+    func numberOfPreviewItems(in panel: QLPreviewPanel!) -> Int {
+        items.count
+    }
+
+    func previewPanel(_ panel: QLPreviewPanel!, previewItemAt index: Int) -> QLPreviewItem! {
+        items[index]
+    }
+}
+
+enum JobFilter: String, CaseIterable, Identifiable {
+    case all = "Tümü"
+    case waiting = "Bekleyen"
+    case done = "Tamam"
+    case issues = "Uyarı/Hata"
+    case skipped = "Atlandı"
+    var id: String { rawValue }
+}
+
 struct JobList: View {
     @EnvironmentObject var store: Store
+    @State private var selection: Set<UUID> = []
+    @State private var filter: JobFilter = .all
 
-    var body: some View {
-        List {
-            ForEach(store.jobs) { job in
-                JobRow(job: job)
+    private var showFilterBar: Bool {
+        store.jobs.count >= 10 || store.jobs.contains {
+            switch $0.state {
+            case .failed, .skipped: return true
+            case .done(_, _, _, let warning): return warning
+            default: return false
             }
         }
-        .listStyle(.inset)
+    }
+
+    private var filteredJobs: [Job] {
+        guard showFilterBar, filter != .all else { return store.jobs }
+        return store.jobs.filter { job in
+            switch filter {
+            case .all: return true
+            case .waiting:
+                switch job.state {
+                case .waiting, .working, .cancelled: return true
+                default: return false
+                }
+            case .done:
+                switch job.state {
+                case .done(_, _, _, let warning): return !warning
+                case .notSmaller: return true
+                default: return false
+                }
+            case .issues:
+                switch job.state {
+                case .failed: return true
+                case .done(_, _, _, let warning): return warning
+                default: return false
+                }
+            case .skipped:
+                if case .skipped = job.state { return true }
+                return false
+            }
+        }
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            if showFilterBar {
+                HStack {
+                    Picker("Filtre", selection: $filter) {
+                        ForEach(JobFilter.allCases) { Text($0.rawValue).tag($0) }
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                Divider()
+            }
+            List(selection: $selection) {
+                ForEach(filteredJobs) { job in
+                    JobRow(job: job)
+                        .tag(job.id)
+                }
+            }
+            .listStyle(.inset)
+            .onDeleteCommand {
+                let ids = selection
+                store.remove(ids: ids)
+                selection.subtract(ids.filter { id in !store.jobs.contains { $0.id == id } })
+            }
+            .onKeyPress(.space) {
+                let urls = filteredJobs
+                    .filter { selection.contains($0.id) }
+                    .map { job -> URL in
+                        if case .done(let out, _, _, _) = job.state { return out }
+                        return job.source
+                    }
+                guard !urls.isEmpty else { return .ignored }
+                QuickLookPreview.shared.toggle(urls)
+                return .handled
+            }
+            .onChange(of: showFilterBar) { _, visible in
+                if !visible { filter = .all }
+            }
+        }
     }
 }
 
@@ -407,7 +544,7 @@ struct JobRow: View {
 
     var body: some View {
         HStack(spacing: 12) {
-            Image(nsImage: NSWorkspace.shared.icon(forFile: job.url.path))
+            Image(nsImage: job.icon)
                 .resizable()
                 .frame(width: 34, height: 34)
             VStack(alignment: .leading, spacing: 2) {
@@ -428,9 +565,13 @@ struct JobRow: View {
             if case .done(let out, _, _, _) = job.state {
                 Button("Küçük dosyayı Finder'da göster") { NSWorkspace.shared.activateFileViewerSelecting([out]) }
                 Button("Küçük dosyayı aç") { NSWorkspace.shared.open(out) }
+                Button("Hızlı Bakış") { QuickLookPreview.shared.toggle([out]) }
+            } else {
+                Button("Hızlı Bakış") { QuickLookPreview.shared.toggle([job.source]) }
+                    .disabled(!store.canRerun(job))
             }
             switch job.state {
-            case .done, .notSmaller:
+            case .done, .notSmaller, .skipped:
                 if store.canRerun(job) {
                     Button("Farklı ayarla yeniden küçült") { store.rerun(job) }
                         .disabled(store.running)
@@ -441,8 +582,10 @@ struct JobRow: View {
                 EmptyView()
             }
             Button("Orijinali Finder'da göster") { NSWorkspace.shared.activateFileViewerSelecting([job.source]) }
+                .disabled(!store.canRerun(job))
             Divider()
             Button("Listeden kaldır") { store.remove(job) }
+                .disabled(store.running && store.isWorking(job))
         }
     }
 
@@ -454,6 +597,13 @@ struct JobRow: View {
             parts.append((job.url.deletingLastPathComponent().path as NSString).abbreviatingWithTildeInPath)
         }
         return parts.joined(separator: " · ")
+    }
+
+    private func gainBadge(before: Int64, after: Int64) -> String {
+        let pct = Int(((1 - Double(after) / Double(max(before, 1))) * 100).rounded())
+        if pct <= 0 && after < before { return "−<%1" }
+        if pct >= 100 && after > 0 { return "−>%99" }
+        return "−%\(pct)"
     }
 
     @ViewBuilder private var status: some View {
@@ -471,20 +621,27 @@ struct JobRow: View {
             default:
                 Text("Bekliyor").foregroundStyle(.secondary)
             }
-        case .working(let p):
-            HStack(spacing: 8) {
-                if p < 0 {
-                    ProgressView().controlSize(.small)
-                    Text("İşleniyor").foregroundStyle(.secondary)
-                } else {
-                    ProgressView(value: p).frame(width: 110)
-                    Text("%\(Int(p * 100))").monospacedDigit().foregroundStyle(.secondary).frame(width: 38, alignment: .trailing)
+        case .working(let p, let detail):
+            VStack(alignment: .trailing, spacing: 2) {
+                HStack(spacing: 8) {
+                    if p < 0 {
+                        ProgressView().controlSize(.small)
+                        Text("İşleniyor").foregroundStyle(.secondary)
+                    } else {
+                        ProgressView(value: p).frame(width: 110)
+                        Text("%\(Int(p * 100))").monospacedDigit().foregroundStyle(.secondary).frame(width: 38, alignment: .trailing)
+                    }
+                }
+                if let detail {
+                    Text(detail)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
             }
         case .done(let out, let size, _, let warning):
             HStack(spacing: 8) {
                 Text("\(Format.bytes(size))").monospacedDigit()
-                Text("−%\(Int(((1 - Double(size) / Double(max(job.size, 1))) * 100).rounded()))")
+                Text(gainBadge(before: job.size, after: size))
                     .font(.callout.weight(.semibold).monospacedDigit())
                     .foregroundStyle(.white)
                     .padding(.horizontal, 7).padding(.vertical, 2)
@@ -496,19 +653,33 @@ struct JobRow: View {
                     .help("Finder'da göster")
             }
         case .skipped(let reason):
-            Label("Atlandı", systemImage: "minus.circle")
-                .foregroundStyle(.secondary)
-                .help(reason)
-            Text(reason).font(.caption).foregroundStyle(.secondary).lineLimit(2).frame(maxWidth: 180, alignment: .trailing)
+            VStack(alignment: .trailing, spacing: 2) {
+                Label("Atlandı", systemImage: "minus.circle")
+                    .foregroundStyle(.secondary)
+                    .help(reason)
+                Text(reason)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.trailing)
+                    .frame(maxWidth: 180, alignment: .trailing)
+            }
         case .notSmaller:
             Label("Zaten küçük", systemImage: "checkmark.circle")
                 .foregroundStyle(.secondary)
                 .help("Daha fazla küçültülemedi; dosyaya dokunulmadı.")
         case .failed(let message):
-            Label("Hata", systemImage: "exclamationmark.triangle.fill")
-                .foregroundStyle(.red)
-                .help(message)
-            Text(message).font(.caption).foregroundStyle(.red).lineLimit(2).frame(maxWidth: 180, alignment: .trailing)
+            VStack(alignment: .trailing, spacing: 2) {
+                Label("Hata", systemImage: "exclamationmark.triangle.fill")
+                    .foregroundStyle(.red)
+                    .help(message)
+                Text(message)
+                    .font(.caption)
+                    .foregroundStyle(.red)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.trailing)
+                    .frame(maxWidth: 180, alignment: .trailing)
+            }
         case .cancelled:
             Text("Durduruldu").foregroundStyle(.secondary)
         }
@@ -525,9 +696,11 @@ struct BottomBar: View {
             summary
             Spacer()
             Button { store.pickFiles() } label: { Label("Ekle", systemImage: "plus") }
-                .disabled(store.running)
             Button("Temizle") { store.clear() }
                 .disabled(store.jobs.isEmpty)
+            if !store.running && store.pendingCount == 0 && store.rerunnableCount > 0 {
+                Button("Tekrarla") { store.rerunAll() }
+            }
             if store.running {
                 Button(role: .cancel) { store.stop() } label: { Label("Durdur", systemImage: "stop.fill") }
                     .keyboardShortcut(.cancelAction)
@@ -553,10 +726,21 @@ struct BottomBar: View {
                     Text("Ekleniyor… \(n) dosya").font(.headline)
                 }
             }
-            if t.count > 0 && t.before > t.after {
+            if store.running {
+                let rp = store.runProgress
+                Text("\(rp.done)/\(rp.total) işleniyor").font(.headline)
+                if t.count > 0 && t.before > t.after {
+                    Text("\(Format.bytes(t.before - t.after)) kazanıldı")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            } else if t.count > 0 && t.before > t.after {
                 Text("\(Format.bytes(t.before - t.after)) kazanıldı")
                     .font(.headline)
                 Text("\(Format.bytes(t.before)) → \(Format.bytes(t.after)) · \(t.count) dosya")
+                    .font(.caption).foregroundStyle(.secondary)
+            } else if store.pendingCount == 0 && t.count > 0 {
+                Text("\(t.count) dosya işlendi · kazanç yok").font(.headline)
+                Text(Format.bytes(t.before))
                     .font(.caption).foregroundStyle(.secondary)
             } else if !store.jobs.isEmpty {
                 Text("\(store.jobs.count) dosya").font(.headline)

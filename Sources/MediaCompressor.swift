@@ -79,9 +79,13 @@ enum MediaCompressor {
         let target = max(0.01, o.videoTargetMB) * 1_000_000
         let (natural, fps) = try await vt.load(.naturalSize, .nominalFrameRate)
         let srcW = Double(abs(natural.width)), srcH = Double(abs(natural.height))
+        guard srcW > 0, srcH > 0 else { throw Failure("Video boyutu okunamadı") }
         let srcShort = Int(min(srcW, srcH))
+        let maxStart = o.videoMaxShort > 0 ? min(srcShort, o.videoMaxShort) : srcShort
         let fps30 = fps > 31
-        let steps = Array(Set([srcShort, 1080, 720, 480].filter { $0 <= srcShort })).sorted(by: >)
+        var stepCandidates = [maxStart, 1080, 720, 480].filter { $0 <= maxStart }
+        if stepCandidates.isEmpty { stepCandidates = [maxStart] }
+        let steps = Array(Set(stepCandidates)).sorted(by: >)
         let audioBits = Double(audioCount * o.videoAudioKbps * 1000)
         var l = Ladder(steps: steps, step: 0, bps: max(150_000, target * 8 * 0.95 / duration - audioBits), fps30: fps30,
                        threshold: o.videoCodec == .hevc ? 0.03 : 0.045, srcW: srcW, srcH: srcH,
@@ -90,11 +94,27 @@ enum MediaCompressor {
         return l
     }
 
+    private static func effectiveAudioKbps(for at: AVAssetTrack, targetKbps: Int) async -> Int {
+        let (formats, srcBits) = (try? await at.load(.formatDescriptions, .estimatedDataRate)) ?? ([], 0)
+        var srcCh = 2
+        if let fd = formats.first, let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(fd)?.pointee {
+            srcCh = Int(asbd.mChannelsPerFrame)
+        }
+        let ch = srcCh == 1 ? 1 : 2
+        let wanted = ch == 1 ? max(48, targetKbps * 2 / 3) : targetKbps
+        let srcKbps = Int(srcBits / 1000)
+        return srcKbps > 0 ? min(wanted, max(24, srcKbps)) : wanted
+    }
+
     /// Tahmini çıktı boyutu: kalite kipinde örnek parçanın bit hızından, hedef kipinde hedefin kendisi.
     static func estimate(_ src: URL, kind: Kind, o: Options, cancel: CancelFlag) async throws -> Estimate {
         let s = try await prepare(src, kind: kind)
-        let audioBytes = Double(s.layout.audio.count * (s.videoTrack != nil ? o.videoAudioKbps : o.audioKbps) * 1000)
-            * s.duration / 8
+        let baseKbps = s.videoTrack != nil ? o.videoAudioKbps : o.audioKbps
+        var totalAudioKbps = 0
+        for at in s.layout.audio {
+            totalAudioKbps += await effectiveAudioKbps(for: at, targetKbps: baseKbps)
+        }
+        let audioBytes = Double(totalAudioKbps * 1000) * s.duration / 8
         guard let vt = s.videoTrack else { return Estimate(bytes: Int64(audioBytes), note: nil) }
         if o.videoMode == .targetSize {
             let target = max(0.01, o.videoTargetMB) * 1_000_000
@@ -107,6 +127,7 @@ enum MediaCompressor {
     }
 
     static func compress(_ src: URL, into dir: URL, kind: Kind, o: Options, cancel: CancelFlag,
+                         status: @escaping (String?) -> Void = { _ in },
                          progress: @escaping (Double) -> Void) async throws -> Produced {
         let s = try await prepare(src, kind: kind)
         let (asset, duration, videoTrack, layout) = (s.asset, s.duration, s.videoTrack, s.layout)
@@ -139,7 +160,7 @@ enum MediaCompressor {
             return Produced(url: out, notes: layout.dropped + lost, lostContent: !(layout.dropped + lost).isEmpty)
         }
         var result = try await fitToTarget(src, asset, videoTrack: vt, layout: layout, duration: duration, into: dir,
-                                           o: o, cancel: cancel, progress: progress)
+                                           o: o, cancel: cancel, status: status, progress: progress)
         if !layout.dropped.isEmpty { result.notes += layout.dropped; result.lostContent = true }
         return result
     }
@@ -147,6 +168,7 @@ enum MediaCompressor {
     /// Kaynağın izleri: hangileri kodlanır, hangileri olduğu gibi aktarılır, hangileri atılır.
     struct TrackLayout {
         var audio: [AVAssetTrack] = []
+        var defaultAudioIndex = 0
         var subtitles: [AVAssetTrack] = []
         var chapters: [AVTimedMetadataGroup] = []
         /// Taşınamayan, kullanıcının fark edeceği izler için notlar
@@ -175,6 +197,12 @@ enum MediaCompressor {
                 if regular.contains(where: { lang == nil || $0.1 == nil || $0.1 == lang }) { continue }
                 l.audio.append(t)
             }
+            for (idx, t) in l.audio.enumerated() {
+                if (try? await t.load(.isEnabled)) == true {
+                    l.defaultAudioIndex = idx
+                    break
+                }
+            }
             for t in tracks where t !== videoTrack && t.mediaType != .audio && !chapterTrackIDs.contains(t.trackID) {
                 switch t.mediaType {
                 case .subtitle, .text:
@@ -192,7 +220,8 @@ enum MediaCompressor {
                 }
             }
             if let locale = try await asset.load(.availableChapterLocales).first {
-                l.chapters = (try? await asset.loadChapterMetadataGroups(withTitleLocale: locale, containingItemsWithCommonKeys: [])) ?? []
+                l.chapters = ((try? await asset.loadChapterMetadataGroups(withTitleLocale: locale, containingItemsWithCommonKeys: [])) ?? [])
+                    .sorted { CMTimeCompare($0.timeRange.start, $1.timeRange.start) < 0 }
             }
             return l
         }
@@ -209,7 +238,9 @@ enum MediaCompressor {
     /// Kodlayıcının sabit kalite ayarını (AVVideoQualityKey) kabul edip etmediği; kodek başına bir kez denenir.
     /// KU_KALITE_YOK desteklemeyen donanımı taklit eder (test.sh için).
     static func qualitySupported(_ codec: VideoCodecChoice) -> Bool {
+        #if TEST_HOOKS
         if ProcessInfo.processInfo.environment["KU_KALITE_YOK"] != nil { return false }
+        #endif
         qualityLock.lock(); defer { qualityLock.unlock() }
         if let known = qualityCache[codec] { return known }
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("kucult-kalite-\(UUID().uuidString).mp4")
@@ -262,6 +293,7 @@ enum MediaCompressor {
     /// sonuç hedefi aşarsa daha düşük ayarla en fazla iki kez yeniden kodlanır.
     private static func fitToTarget(_ src: URL, _ asset: AVURLAsset, videoTrack vt: AVAssetTrack, layout: TrackLayout,
                                     duration: Double, into dir: URL, o: Options, cancel: CancelFlag,
+                                    status: @escaping (String?) -> Void = { _ in },
                                     progress: @escaping (Double) -> Void) async throws -> Produced {
         let target = max(0.01, o.videoTargetMB) * 1_000_000
         if Double(Engine.fileSize(src)) <= target { throw Skipped(reason: "Zaten hedefin altında") }
@@ -274,11 +306,12 @@ enum MediaCompressor {
         var best: (url: URL, size: Int64, step: Int, lost: [String])?
         for attempt in 1...3 {
             if cancel.isSet { throw CancellationError() }
+            if attempt > 1 { status("\(attempt). deneme · \(steps[step])p") }
             let out = dir.appendingPathComponent("deneme-\(attempt).mp4")
             progress(0)
             let lost = try await encodeOnce(asset, videoTrack: vt, layout: layout, duration: duration,
-                                 plan: EncodePlan(maxShort: steps[step], fps30: fps30, bitrate: bps),
-                                 out: out, o: o, cancel: cancel, progress: progress)
+                                            plan: EncodePlan(maxShort: steps[step], fps30: fps30, bitrate: bps),
+                                            out: out, o: o, cancel: cancel, progress: progress)
             let size = Engine.fileSize(out)
             if let b = best, b.size <= size {
                 try? FileManager.default.removeItem(at: out)
@@ -287,8 +320,17 @@ enum MediaCompressor {
                 best = (out, size, step, lost)
             }
             if Double(size) <= target { break }
-            bps *= target / Double(size) * 0.97
-            if bpp(step, bps) < threshold, step < steps.count - 1 { step += 1 }
+            guard size > 0 else {
+                bps = max(150_000, bps * 0.5)
+                while bpp(step, bps) < threshold, step < steps.count - 1 { step += 1 }
+                continue
+            }
+            let audioBytes = Double(layout.audio.count * o.videoAudioKbps * 1000) * duration / 8
+            let actualVideo = max(Double(size) - audioBytes, Double(size) * 0.25)
+            let targetVideo = max(target - audioBytes, target * 0.15)
+            let ratio = min(0.95, (targetVideo / actualVideo) * 0.96)
+            bps = max(150_000, bps * ratio)
+            while bpp(step, bps) < threshold, step < steps.count - 1 { step += 1 }
         }
         guard let best else { throw Failure("Çıktı oluşturulamadı") }
 
@@ -313,8 +355,10 @@ enum MediaCompressor {
     private static func encodeOnce(_ asset: AVURLAsset, videoTrack: AVAssetTrack?, layout: TrackLayout, duration: Double,
                                    plan: EncodePlan, out: URL, o: Options, cancel: CancelFlag,
                                    progress: @escaping (Double) -> Void) async throws -> [String] {
+        #if TEST_HOOKS
         // KU_SAYAC: örnek dahil her kodlamayı yazar (test.sh kodlama sayısını denetler)
         if ProcessInfo.processInfo.environment["KU_SAYAC"] != nil { FileHandle.standardError.write(Data("KU_KODLAMA\n".utf8)) }
+        #endif
         var lost: [String] = []
         var videoInput: AVAssetWriterInput?
         let isVideo = videoTrack != nil
@@ -327,12 +371,13 @@ enum MediaCompressor {
         var pumps: [Pump] = []
 
         if let vt = videoTrack {
-            let (natural, transform, fps, dataRate, formats, traits) = try await vt.load(
+            let (natural, transform, fps, _, formats, traits) = try await vt.load(
                 .naturalSize, .preferredTransform, .nominalFrameRate, .estimatedDataRate, .formatDescriptions, .mediaCharacteristics)
             let hdr = traits.contains(.containsHDRVideo)
             let keepHDR = hdr && o.videoCodec == .hevc
 
             let srcW = abs(natural.width), srcH = abs(natural.height)
+            guard srcW > 0, srcH > 0 else { throw Failure("Video boyutu okunamadı") }
             var scale = 1.0
             if plan.maxShort > 0, min(srcW, srcH) > CGFloat(plan.maxShort) {
                 scale = Double(plan.maxShort) / Double(min(srcW, srcH))
@@ -343,10 +388,7 @@ enum MediaCompressor {
 
             // Bit hızı kipi (hedef boyut ya da kaynak sınırı) ya da VideoToolbox sabit kalite kipi
             var rateKeys: [String: Any]
-            if var bitrate = plan.bitrate {
-                let srcCodec = formats.first.map { CMFormatDescriptionGetMediaSubType($0) } ?? 0
-                let ceiling = (srcCodec == kCMVideoCodecType_H264 && o.videoCodec == .hevc) ? 0.6 : 0.85
-                if dataRate > 0 { bitrate = min(bitrate, Double(dataRate) * ceiling * scale * scale) }
+            if let bitrate = plan.bitrate {
                 rateKeys = [AVVideoAverageBitRateKey: Int(max(bitrate, 150_000))]
             } else {
                 rateKeys = [AVVideoQualityKey: plan.quality ?? VideoQualityStep.nearest(o.videoQuality).vtQuality]
@@ -396,7 +438,10 @@ enum MediaCompressor {
                 throw Failure("Bu video ayarları desteklenmiyor")
             }
             let input = AVAssetWriterInput(mediaType: .video, outputSettings: settings)
-            input.transform = transform
+            let linear = CGAffineTransform(a: transform.a, b: transform.b, c: transform.c, d: transform.d, tx: 0, ty: 0)
+            let bounds = CGRect(x: 0, y: 0, width: CGFloat(w), height: CGFloat(h)).applying(linear)
+            input.transform = CGAffineTransform(a: transform.a, b: transform.b, c: transform.c, d: transform.d,
+                                                tx: -bounds.minX, ty: -bounds.minY)
             input.expectsMediaDataInRealTime = false
             let output = AVAssetReaderTrackOutput(track: vt, outputSettings: readerSettings)
             output.alwaysCopiesSampleData = false
@@ -404,18 +449,19 @@ enum MediaCompressor {
             reader.add(output); writer.add(input)
             videoInput = input
             pumps.append(Pump(output: output, input: input, isVideo: true,
-                              minGap: outFps < srcFps ? 0.9 / outFps : 0))
+                              targetFrameInterval: outFps < srcFps ? 1.0 / outFps : 0))
         }
 
         var audioInputs: [AVAssetWriterInput] = []
-        for at in layout.audio {
+        var defaultAudioInput: AVAssetWriterInput?
+        for (idx, at) in layout.audio.enumerated() {
             let (formats, srcBits) = try await at.load(.formatDescriptions, .estimatedDataRate)
             var srcRate = 44100.0, srcCh = 2
             if let fd = formats.first, let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(fd)?.pointee {
                 srcRate = asbd.mSampleRate
                 srcCh = Int(asbd.mChannelsPerFrame)
             }
-            let ch = srcCh <= 1 ? 1 : 2
+            let ch = srcCh == 1 ? 1 : 2
             // Kaynağın örnekleme hızı ve bit hızı aşılmaz; yoksa dosya küçülmek yerine büyür
             let aacRates: [Double] = [8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000]
             let fallbackRate = srcRate >= 47000 ? 48000.0 : 44100.0
@@ -423,21 +469,24 @@ enum MediaCompressor {
             let wanted = ch == 1 ? max(48, audioKbps * 2 / 3) : audioKbps
             let srcKbps = Int(srcBits / 1000)
             let capped = srcKbps > 0 ? min(wanted, max(24, srcKbps)) : wanted
-            var layout = AudioChannelLayout()
-            layout.mChannelLayoutTag = ch == 1 ? kAudioChannelLayoutTag_Mono : kAudioChannelLayoutTag_Stereo
-            let layoutData = Data(bytes: &layout, count: MemoryLayout<AudioChannelLayout>.size)
+            var channelLayout = AudioChannelLayout()
+            channelLayout.mChannelLayoutTag = ch == 1 ? kAudioChannelLayoutTag_Mono : kAudioChannelLayoutTag_Stereo
+            let layoutData = Data(bytes: &channelLayout, count: MemoryLayout<AudioChannelLayout>.size)
 
-            func aac(_ rate: Double, _ kbps: Int) -> [String: Any] {
+            func aac(_ rate: Double, _ bps: Int) -> [String: Any] {
                 [AVFormatIDKey: kAudioFormatMPEG4AAC, AVSampleRateKey: rate, AVNumberOfChannelsKey: ch,
-                 AVChannelLayoutKey: layoutData, AVEncoderBitRateKey: kbps * 1000]
+                 AVChannelLayoutKey: layoutData, AVEncoderBitRateKey: bps]
             }
-            // Düşük örnekleme hızında her bit hızı geçerli olmayabilir; olmazsa standart ayara dönülür
+            // Düşük örnekleme hızında her bit hızı geçerli olmayabilir; en yakın geçerli AAC bit hızına oturtulur
             var rate = nativeRate
-            var settings = aac(nativeRate, capped)
-            if !validAAC(rate: nativeRate, channels: ch, bitrate: capped * 1000) {
+            var targetBps = capped * 1000
+            if let snapped = nearestValidAACBitrate(rate: nativeRate, channels: ch, target: targetBps) {
+                targetBps = snapped
+            } else {
                 rate = fallbackRate
-                settings = aac(fallbackRate, wanted)
+                targetBps = nearestValidAACBitrate(rate: fallbackRate, channels: ch, target: targetBps) ?? targetBps
             }
+            let settings = aac(rate, targetBps)
             if writer.canApply(outputSettings: settings, forMediaType: .audio) {
                 let output = AVAssetReaderTrackOutput(track: at, outputSettings: [
                     AVFormatIDKey: kAudioFormatLinearPCM,
@@ -449,11 +498,13 @@ enum MediaCompressor {
                 input.expectsMediaDataInRealTime = false
                 input.languageCode = try? await at.load(.languageCode)
                 input.extendedLanguageTag = try? await at.load(.extendedLanguageTag)
-                input.marksOutputTrackAsEnabled = audioInputs.isEmpty
+                let isDefault = idx == layout.defaultAudioIndex
+                input.marksOutputTrackAsEnabled = isDefault
                 if reader.canAdd(output), writer.canAdd(input) {
                     reader.add(output); writer.add(input)
                     audioInputs.append(input)
-                    pumps.append(Pump(output: output, input: input, isVideo: false, minGap: 0))
+                    if isDefault { defaultAudioInput = input }
+                    pumps.append(Pump(output: output, input: input, isVideo: false, targetFrameInterval: 0))
                     continue
                 }
             }
@@ -462,23 +513,32 @@ enum MediaCompressor {
         if !isVideo, pumps.isEmpty { throw Failure("Ses ayarları desteklenmiyor") }
         // Diller arasında oynatıcıda seçim yapılabilsin
         if audioInputs.count > 1 {
-            let group = AVAssetWriterInputGroup(inputs: audioInputs, defaultInput: audioInputs[0])
+            let group = AVAssetWriterInputGroup(inputs: audioInputs, defaultInput: defaultAudioInput ?? audioInputs[0])
             if writer.canAdd(group) { writer.add(group) }
         }
 
         // Altyazılar kodlanmadan aktarılır
+        var subtitleInputs: [AVAssetWriterInput] = []
         for st in layout.subtitles {
             let hint = try await st.load(.formatDescriptions).first
             let output = AVAssetReaderTrackOutput(track: st, outputSettings: nil)
             let input = AVAssetWriterInput(mediaType: st.mediaType, outputSettings: nil, sourceFormatHint: hint)
             input.languageCode = try? await st.load(.languageCode)
+            input.extendedLanguageTag = try? await st.load(.extendedLanguageTag)
+            input.marksOutputTrackAsEnabled = (try? await st.load(.isEnabled)) ?? false
             input.expectsMediaDataInRealTime = false
             if reader.canAdd(output), writer.canAdd(input) {
                 reader.add(output); writer.add(input)
-                pumps.append(Pump(output: output, input: input, isVideo: false, minGap: 0))
+                subtitleInputs.append(input)
+                pumps.append(Pump(output: output, input: input, isVideo: false, targetFrameInterval: 0))
             } else {
                 lost.append("altyazı taşınamadı")
             }
+        }
+        if subtitleInputs.count > 1 {
+            let defSub = subtitleInputs.first { $0.marksOutputTrackAsEnabled }
+            let subGroup = AVAssetWriterInputGroup(inputs: subtitleInputs, defaultInput: defSub)
+            if writer.canAdd(subGroup) { writer.add(subGroup) }
         }
 
         // Bölümler: görüntü (yoksa ilk ses) izine bağlı, gizli bir metin izi
@@ -523,7 +583,7 @@ enum MediaCompressor {
         writer.startSession(atSourceTime: plan.range?.start ?? .zero)
 
         // Ses dosyalarında ilerleme ses izinden, videolarda görüntü izinden okunur
-        let progressPump = pumps.contains(where: \.isVideo) ? pumps.firstIndex(where: \.isVideo)! : 0
+        let progressPump = pumps.firstIndex(where: \.isVideo) ?? 0
         await withTaskGroup(of: Void.self) { group in
             if let (input, samples) = chapterFeed {
                 group.addTask { await feed(input, samples, writer: writer, cancel: cancel) }
@@ -546,6 +606,10 @@ enum MediaCompressor {
             writer.cancelWriting()
             throw Failure("Okuma hatası: \(reader.error?.localizedDescription ?? "")")
         }
+        if pumps.contains(where: \.appendFailed) {
+            writer.cancelWriting()
+            throw Failure("Yazma hatası: \(writer.error?.localizedDescription ?? "örnek eklenemedi")")
+        }
         await writer.finishWriting()
         guard writer.status == .completed else {
             throw Failure("Yazma hatası: \(writer.error?.localizedDescription ?? "")")
@@ -555,12 +619,24 @@ enum MediaCompressor {
 
     /// Önceden hazırlanmış örnekleri (bölüm başlıkları) girişe yazar.
     private static func feed(_ input: AVAssetWriterInput, _ samples: [CMSampleBuffer], writer: AVAssetWriter, cancel: CancelFlag) async {
+        let queue = DispatchQueue(label: "kucult.bolum")
+        var token = -1
+        defer { cancel.removeHandler(token) }
         await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in
             var next = 0, finished = false
-            input.requestMediaDataWhenReady(on: DispatchQueue(label: "kucult.bolum")) {
+            func finish() {
+                guard !finished else { return }
+                finished = true
+                if writer.status == .writing { input.markAsFinished() }
+                c.resume()
+            }
+            token = cancel.onCancel {
+                queue.async { finish() }
+            }
+            input.requestMediaDataWhenReady(on: queue) {
                 while !finished && input.isReadyForMoreMediaData {
-                    if next == samples.count || cancel.isSet || writer.status == .failed || !input.append(samples[next]) {
-                        finished = true; input.markAsFinished(); c.resume(); return
+                    if next == samples.count || cancel.isSet || writer.status == .failed || writer.status == .cancelled || !input.append(samples[next]) {
+                        finish(); return
                     }
                     next += 1
                 }
@@ -610,17 +686,18 @@ enum MediaCompressor {
 
     private static func even(_ v: Double) -> Int { max(2, Int((v / 2).rounded()) * 2) }
 
-    /// AAC kodlayıcısının bu örnekleme hızı ve kanal sayısında verilen bit hızını kabul edip etmediği.
-    private static func validAAC(rate: Double, channels: Int, bitrate: Int) -> Bool {
-        guard let inFmt = AVAudioFormat(standardFormatWithSampleRate: rate, channels: AVAudioChannelCount(channels)) else { return false }
+    /// AAC kodlayıcısının bu örnekleme hızı ve kanal sayısında kabul ettiği hedefe en yakın bit hızı.
+    private static func nearestValidAACBitrate(rate: Double, channels: Int, target: Int) -> Int? {
+        guard let inFmt = AVAudioFormat(standardFormatWithSampleRate: rate, channels: AVAudioChannelCount(channels)) else { return nil }
         var asbd = AudioStreamBasicDescription(mSampleRate: rate, mFormatID: kAudioFormatMPEG4AAC, mFormatFlags: 0, mBytesPerPacket: 0,
                                                mFramesPerPacket: 1024, mBytesPerFrame: 0, mChannelsPerFrame: UInt32(channels),
                                                mBitsPerChannel: 0, mReserved: 0)
         guard let outFmt = AVAudioFormat(streamDescription: &asbd),
               let converter = AVAudioConverter(from: inFmt, to: outFmt),
-              let ranges = converter.applicableEncodeBitRates else { return false }
-        return ranges.contains { $0.intValue == bitrate } || (ranges.map(\.intValue).min() ?? .max) <= bitrate
-            && (ranges.map(\.intValue).max() ?? 0) >= bitrate
+              let ranges = converter.applicableEncodeBitRates else { return nil }
+        let valid = ranges.map(\.intValue).filter { $0 > 0 }.sorted()
+        guard !valid.isEmpty else { return nil }
+        return valid.last { $0 <= target } ?? valid.first
     }
 }
 
@@ -628,35 +705,54 @@ private final class Pump: @unchecked Sendable {
     let output: AVAssetReaderOutput
     let input: AVAssetWriterInput
     let isVideo: Bool
-    let minGap: Double
+    let targetFrameInterval: Double
+    private(set) var appendFailed = false
 
-    init(output: AVAssetReaderOutput, input: AVAssetWriterInput, isVideo: Bool, minGap: Double) {
-        self.output = output; self.input = input; self.isVideo = isVideo; self.minGap = minGap
+    init(output: AVAssetReaderOutput, input: AVAssetWriterInput, isVideo: Bool, targetFrameInterval: Double) {
+        self.output = output; self.input = input; self.isVideo = isVideo; self.targetFrameInterval = targetFrameInterval
     }
 
     func run(reader: AVAssetReader, writer: AVAssetWriter, cancel: CancelFlag, time: @escaping (Double) -> Void) async {
+        let queue = DispatchQueue(label: "kucult.pump.\(isVideo ? "v" : "a")")
+        var token = -1
+        defer { cancel.removeHandler(token) }
         await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in
-            let queue = DispatchQueue(label: "kucult.pump.\(isVideo ? "v" : "a")")
             var finished = false
-            var lastKept = -Double.infinity
+            var nextKeepTime = -Double.infinity
             var lastReport = 0.0
             func finish() {
                 guard !finished else { return }
                 finished = true
-                input.markAsFinished()
+                if writer.status == .writing { input.markAsFinished() }
                 c.resume()
+            }
+            token = cancel.onCancel {
+                queue.async { finish() }
             }
             input.requestMediaDataWhenReady(on: queue) { [self] in
                 while !finished && input.isReadyForMoreMediaData {
-                    if cancel.isSet || reader.status != .reading || writer.status == .failed { finish(); return }
+                    if cancel.isSet || reader.status != .reading || writer.status == .failed || writer.status == .cancelled {
+                        finish(); return
+                    }
                     guard let sample = output.copyNextSampleBuffer() else { finish(); return }
                     let t = CMSampleBufferGetPresentationTimeStamp(sample).seconds
-                    if minGap > 0, t.isFinite {
-                        if t - lastKept < minGap { continue }
-                        lastKept = t
+                    if targetFrameInterval > 0, t.isFinite {
+                        if nextKeepTime == -Double.infinity {
+                            nextKeepTime = t + targetFrameInterval
+                        } else if t + 0.002 < nextKeepTime {
+                            continue
+                        } else {
+                            let next = nextKeepTime + targetFrameInterval
+                            nextKeepTime = next <= t ? t + targetFrameInterval : next
+                        }
                     }
                     if t.isFinite, t - lastReport > 0.25 { lastReport = t; time(t) }
-                    if !input.append(sample) { reader.cancelReading(); finish(); return }
+                    if !input.append(sample) {
+                        appendFailed = true
+                        reader.cancelReading()
+                        finish()
+                        return
+                    }
                 }
             }
         }

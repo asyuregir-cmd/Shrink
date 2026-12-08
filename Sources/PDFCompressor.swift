@@ -7,33 +7,55 @@ import Vision
 
 enum PDFCompressor {
     static func compress(_ src: URL, into dir: URL, o: Options, cancel: CancelFlag,
+                         status: @escaping (String?) -> Void = { _ in },
                          progress: @escaping (Double) -> Void) throws -> Produced {
         let doc = try openChecked(src)
         let sourceSize = Engine.fileSize(src)
-        func once(_ o: Options, _ dir: URL) throws -> URL {
+        guard o.pdfUseTarget else {
             switch o.pdfMode {
-            case .smart: return try smart(doc, into: dir, o: o, sourceSize: sourceSize)
-            case .raster: return try raster(doc, into: dir, o: o, cancel: cancel, progress: progress)
+            case .smart: return Produced(url: try smart(doc, into: dir, o: o, sourceSize: sourceSize))
+            case .raster: return Produced(url: try raster(doc, into: dir, o: o, cancel: cancel, progress: progress))
             }
         }
-        guard o.pdfUseTarget else { return Produced(url: try once(o, dir)) }
 
         // Hedef boyut: dpi/kalite çiftleri sırayla denenir, ilk sığanda durulur.
         // Akıllı kipten görüntüye çevirmeye kendiliğinden geçilmez.
         let target = max(0.01, o.pdfTargetMB) * 1_000_000
         if Double(sourceSize) <= target { throw Skipped(reason: "Zaten hedefin altında") }
         var smallest: (url: URL, size: Int64)?
+        var ocrCache: [Int: [VNRecognizedTextObservation]] = [:]
         for (i, rung) in rungs(o).enumerated() {
             if cancel.isSet { throw CancellationError() }
+            if i > 0 { status("\(i + 1). deneme · \(rung.dpi) dpi") }
             var step = o
             step.pdfDPI = rung.dpi
             step.pdfQuality = rung.quality
             let sub = dir.appendingPathComponent("deneme-\(i)")
             try FileManager.default.createDirectory(at: sub, withIntermediateDirectories: true)
-            guard let url = try? once(step, sub) else { continue }
+            let url: URL
+            do {
+                switch o.pdfMode {
+                case .smart:
+                    url = try smart(doc, into: sub, o: step, sourceSize: sourceSize, allowPDFKitFallback: false)
+                case .raster:
+                    url = try raster(doc, into: sub, o: step, cancel: cancel, ocrCache: &ocrCache, progress: progress)
+                }
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                continue
+            }
             let size = Engine.fileSize(url)
             if Double(size) <= target { return Produced(url: url, bypassGainRule: true) }
             if smallest == nil || size < smallest!.size { smallest = (url, size) }
+        }
+        if o.pdfMode == .smart {
+            if cancel.isSet { throw CancellationError() }
+            if let fallback = pdfKitFallback(doc, into: dir) {
+                let size = Engine.fileSize(fallback)
+                if Double(size) <= target { return Produced(url: fallback, bypassGainRule: true) }
+                if smallest == nil || size < smallest!.size { smallest = (fallback, size) }
+            }
         }
         guard let small = smallest else { throw Failure("PDF yeniden yazılamadı") }
         return Produced(url: small.url, notes: ["Hedefe sığmadı: \(Format.bytes(small.size))"], warning: true, bypassGainRule: true)
@@ -61,10 +83,17 @@ enum PDFCompressor {
 
     enum SignatureState { case none, emptyField, signed }
 
-    /// Form alanları (`/Kids` dahil) gezilir; değeri (`/V`) dolu bir `/Sig` alanı varsa belge imzalıdır.
-    /// Alan türü (`/FT`) üst alandan miras alınabilir.
+    /// Form alanları (`/Kids` dahil) ve `/Perms` gezilir; değeri (`/V`) sözlük olarak dolu bir `/Sig` alanı
+    /// ya da sertifika izni varsa belge imzalıdır. Alan türü (`/FT`) üst alandan miras alınabilir.
     static func signatureState(_ doc: CGPDFDocument) -> SignatureState {
         guard let catalog = doc.catalog else { return .none }
+        var perms: CGPDFDictionaryRef?
+        if CGPDFDictionaryGetDictionary(catalog, "Perms", &perms), let perms {
+            var ref: CGPDFDictionaryRef?
+            if CGPDFDictionaryGetDictionary(perms, "DocMDP", &ref) || CGPDFDictionaryGetDictionary(perms, "UR3", &ref) {
+                return .signed
+            }
+        }
         var form: CGPDFDictionaryRef?
         var fields: CGPDFArrayRef?
         guard CGPDFDictionaryGetDictionary(catalog, "AcroForm", &form), let form,
@@ -79,7 +108,10 @@ enum PDFCompressor {
                 let isSig = CGPDFDictionaryGetName(f, "FT", &ft) ? String(cString: ft!) == "Sig" : inheritedSig
                 var v: CGPDFObjectRef?
                 if isSig {
-                    if CGPDFDictionaryGetObject(f, "V", &v) { state = .signed; return }
+                    if CGPDFDictionaryGetObject(f, "V", &v), let v, CGPDFObjectGetType(v) == .dictionary {
+                        state = .signed
+                        return
+                    }
                     state = .emptyField
                 }
                 var kids: CGPDFArrayRef?
@@ -91,10 +123,22 @@ enum PDFCompressor {
         return state
     }
 
+    private static func pdfKitFallback(_ doc: PDFDocument, into dir: URL) -> URL? {
+        let pages = doc.pageCount
+        let b = dir.appendingPathComponent("pdfkit.pdf")
+        if doc.write(to: b, withOptions: [.saveImagesAsJPEGOption: true, .optimizeImagesForScreenOption: true]),
+           PDFDocument(url: b)?.pageCount == pages {
+            return b
+        }
+        try? FileManager.default.removeItem(at: b)
+        return nil
+    }
+
     /// Metin ve çizimler korunur, yalnızca içerdeki görseller yeniden sıkıştırılır.
     /// Ayarlara uyan Quartz filtresi asıl yöntemdir; PDFKit'in kendi JPEG seçeneği yalnızca
-    /// filtre hata verirse ya da %10 küçültemezse denenir.
-    static func smart(_ doc: PDFDocument, into dir: URL, o: Options, sourceSize: Int64) throws -> URL {
+    /// izin verildiğinde ve filtre hata verirse ya da %10 küçültemezse denenir.
+    static func smart(_ doc: PDFDocument, into dir: URL, o: Options, sourceSize: Int64,
+                      allowPDFKitFallback: Bool = true) throws -> URL {
         let pages = doc.pageCount
         func valid(_ url: URL) -> Bool { PDFDocument(url: url)?.pageCount == pages }
         func enough(_ url: URL) -> Bool { Double(Engine.fileSize(url)) <= Double(sourceSize) * 0.9 }
@@ -128,10 +172,8 @@ enum PDFCompressor {
         }
 
         var best = filtered
-        if filtered.map(enough) != true {
-            let b = dir.appendingPathComponent("pdfkit.pdf")
-            if doc.write(to: b, withOptions: [.saveImagesAsJPEGOption: true, .optimizeImagesForScreenOption: true]), valid(b),
-               enough(b) || filtered == nil {
+        if allowPDFKitFallback, filtered.map(enough) != true {
+            if let b = pdfKitFallback(doc, into: dir), enough(b) || filtered == nil {
                 best = b
             }
         }
@@ -145,6 +187,13 @@ enum PDFCompressor {
     /// `pageLimit` verilirse yalnızca ilk sayfalar işlenir (tahmin için).
     static func raster(_ doc: PDFDocument, into dir: URL, o: Options, cancel: CancelFlag, pageLimit: Int? = nil,
                        progress: @escaping (Double) -> Void) throws -> URL {
+        var cache: [Int: [VNRecognizedTextObservation]] = [:]
+        return try raster(doc, into: dir, o: o, cancel: cancel, pageLimit: pageLimit, ocrCache: &cache, progress: progress)
+    }
+
+    static func raster(_ doc: PDFDocument, into dir: URL, o: Options, cancel: CancelFlag, pageLimit: Int? = nil,
+                       ocrCache: inout [Int: [VNRecognizedTextObservation]],
+                       progress: @escaping (Double) -> Void) throws -> URL {
         let flat = dir.appendingPathComponent("sayfalar.pdf")
         var info: [CFString: Any] = [kCGPDFContextCreator: "Küçült"]
         let attrs = doc.documentAttributes ?? [:]
@@ -157,7 +206,7 @@ enum PDFCompressor {
         let n = min(doc.pageCount, pageLimit ?? doc.pageCount)
 
         // Metin tanıma modeli ilk sayfada yüklenir; o sırada süre belirsiz görünür
-        if o.pdfOCR { progress(-1) }
+        if o.pdfOCR && ocrCache.isEmpty { progress(-1) }
         for i in 0..<n {
             if cancel.isSet { ctx.closePDF(); throw CancellationError() }
             try autoreleasepool {
@@ -192,12 +241,50 @@ enum PDFCompressor {
                 var media = CGRect(origin: .zero, size: size)
                 ctx.beginPage(mediaBox: &media)
                 ctx.draw(jimg, in: media)
-                if o.pdfOCR { drawInvisibleText(recognize(img), in: ctx, size: size) }
+                if o.pdfOCR {
+                    let lines: [VNRecognizedTextObservation]
+                    if let cached = ocrCache[i] {
+                        lines = cached
+                    } else {
+                        lines = recognize(img)
+                        ocrCache[i] = lines
+                    }
+                    drawInvisibleText(lines, in: ctx, size: size)
+                }
                 ctx.endPage()
             }
             progress(Double(i + 1) / Double(n))
         }
         ctx.closePDF()
+
+        if pageLimit == nil, let srcRoot = doc.outlineRoot, srcRoot.numberOfChildren > 0,
+           let outDoc = PDFDocument(url: flat) {
+            func cloneOutline(_ srcNode: PDFOutline) -> PDFOutline {
+                let node = PDFOutline()
+                node.label = srcNode.label
+                node.isOpen = srcNode.isOpen
+                if let dest = srcNode.destination ?? (srcNode.action as? PDFActionGoTo)?.destination, let srcPage = dest.page {
+                    let idx = doc.index(for: srcPage)
+                    if idx != NSNotFound, idx >= 0, idx < outDoc.pageCount, let dstPage = outDoc.page(at: idx) {
+                        node.destination = PDFDestination(page: dstPage, at: dest.point)
+                    }
+                }
+                for j in 0..<srcNode.numberOfChildren {
+                    if let child = srcNode.child(at: j) {
+                        node.insertChild(cloneOutline(child), at: node.numberOfChildren)
+                    }
+                }
+                return node
+            }
+            outDoc.outlineRoot = cloneOutline(srcRoot)
+            let outlined = dir.appendingPathComponent("sayfalar-yerimi.pdf")
+            if outDoc.write(to: outlined), PDFDocument(url: outlined)?.pageCount == n {
+                try? FileManager.default.removeItem(at: flat)
+                try FileManager.default.moveItem(at: outlined, to: flat)
+            } else {
+                try? FileManager.default.removeItem(at: outlined)
+            }
+        }
         return flat
     }
 

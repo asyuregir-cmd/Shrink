@@ -69,8 +69,46 @@ struct Outcome {
 final class CancelFlag: @unchecked Sendable {
     private let lock = NSLock()
     private var value = false
+    private var nextID = 0
+    private var handlers: [Int: () -> Void] = [:]
+
     var isSet: Bool { lock.lock(); defer { lock.unlock() }; return value }
-    func set() { lock.lock(); value = true; lock.unlock() }
+
+    func set() {
+        let pending: [() -> Void]
+        lock.lock()
+        if value {
+            lock.unlock()
+            return
+        }
+        value = true
+        pending = Array(handlers.values)
+        handlers.removeAll()
+        lock.unlock()
+        for h in pending { h() }
+    }
+
+    @discardableResult
+    func onCancel(_ handler: @escaping () -> Void) -> Int {
+        lock.lock()
+        if value {
+            lock.unlock()
+            handler()
+            return -1
+        }
+        let id = nextID
+        nextID += 1
+        handlers[id] = handler
+        lock.unlock()
+        return id
+    }
+
+    func removeHandler(_ id: Int) {
+        guard id >= 0 else { return }
+        lock.lock()
+        handlers.removeValue(forKey: id)
+        lock.unlock()
+    }
 }
 
 enum Engine {
@@ -78,12 +116,17 @@ enum Engine {
     private static let placement = NSLock()
 
     static func fileSize(_ url: URL) -> Int64 {
-        Int64((try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
+        let resolved = url.resolvingSymlinksInPath()
+        return (try? FileManager.default.attributesOfItem(atPath: resolved.path)[.size] as? NSNumber)?.int64Value ?? 0
     }
 
-    static func outputDir(for src: URL, _ o: Options) -> URL {
+    static func outputDir(for src: URL, _ o: Options, relativeSubdir: String? = nil) -> URL {
         if o.outputPlace == .folder, !o.outputFolder.isEmpty {
-            return URL(fileURLWithPath: o.outputFolder, isDirectory: true)
+            var dir = URL(fileURLWithPath: o.outputFolder, isDirectory: true)
+            if o.keepFolderStructure, let rel = relativeSubdir, !rel.isEmpty {
+                dir = dir.appendingPathComponent(rel, isDirectory: true)
+            }
+            return dir
         }
         return src.deletingLastPathComponent()
     }
@@ -104,9 +147,11 @@ enum Engine {
     /// "yerine" modunda Çöp'e taşınan da orijinal değil önceki çıktı (`replacing`) olur.
     static func process(_ src: URL, kind: Kind, options o: Options, cancel: CancelFlag,
                         placeAs: URL? = nil, replacing: URL? = nil,
+                        relativeSubdir: String? = nil, precomputed: Produced? = nil,
+                        status: @escaping (String?) -> Void = { _ in },
                         progress: @escaping (Double) -> Void) async throws -> Outcome {
         let fm = FileManager.default
-        let dir = outputDir(for: placeAs ?? src, o)
+        let dir = outputDir(for: placeAs ?? src, o, relativeSubdir: relativeSubdir)
         try fm.createDirectory(at: dir, withIntermediateDirectories: true)
         let tmp = (try? fm.url(for: .itemReplacementDirectory, in: .userDomainMask, appropriateFor: dir, create: true))
             ?? fm.temporaryDirectory.appendingPathComponent("kucult-\(UUID().uuidString)")
@@ -114,12 +159,19 @@ enum Engine {
         defer { try? fm.removeItem(at: tmp) }
 
         var produced: Produced
-        switch kind {
-        case .image: produced = try ImageCompressor.compress(src, into: tmp, o: o)
-        case .video, .audio:
-            produced = try await MediaCompressor.compress(src, into: tmp, kind: kind, o: o, cancel: cancel, progress: progress)
-        case .pdf: produced = try PDFCompressor.compress(src, into: tmp, o: o, cancel: cancel, progress: progress)
-        case .office: produced = Produced(url: try OfficeCompressor.compress(src, into: tmp, o: o, cancel: cancel, progress: progress))
+        if let pre = precomputed, fm.fileExists(atPath: pre.url.path) {
+            let copy = tmp.appendingPathComponent("onizleme").appendingPathExtension(pre.url.pathExtension)
+            try fm.copyItem(at: pre.url, to: copy)
+            produced = Produced(url: copy, notes: pre.notes, warning: pre.warning,
+                                bypassGainRule: pre.bypassGainRule, lostContent: pre.lostContent)
+        } else {
+            switch kind {
+            case .image: produced = try ImageCompressor.compress(src, into: tmp, o: o)
+            case .video, .audio:
+                produced = try await MediaCompressor.compress(src, into: tmp, kind: kind, o: o, cancel: cancel, status: status, progress: progress)
+            case .pdf: produced = try PDFCompressor.compress(src, into: tmp, o: o, cancel: cancel, status: status, progress: progress)
+            case .office: produced = Produced(url: try OfficeCompressor.compress(src, into: tmp, o: o, cancel: cancel, progress: progress))
+            }
         }
         if cancel.isSet { throw CancellationError() }
 
@@ -138,24 +190,43 @@ enum Engine {
         return Outcome(url: dst, notes: produced.notes, warning: produced.warning, trashed: trashed)
     }
 
-    /// Çıktıyı son yerine taşır. Eşzamanlı işlerde ad çakışmasın diye kilit altında çalışır.
+    /// Çıktıyı son yerine taşır. Eşzamanlı işlerde ad çakışmasın diye kilit altında çalışır;
+    /// farklı diskler arası kopyalama kilit dışında yapılarak diğer işler bekletilmez.
     private static func place(_ produced: URL, for src: URL, placeAs: URL?, replacing: URL?, in dir: URL,
                               _ o: Options) throws -> (URL, URL?) {
         let fm = FileManager.default
+        let prodVol = (try? produced.resourceValues(forKeys: [.volumeIdentifierKey]))?.volumeIdentifier as? NSObject
+        let dirVol = (try? dir.resourceValues(forKeys: [.volumeIdentifierKey]))?.volumeIdentifier as? NSObject
+        var ready = produced
+        var transfer: URL?
+        if prodVol == nil || dirVol == nil || prodVol != dirVol {
+            let ext = produced.pathExtension
+            let baseTemp = dir.appendingPathComponent(".\(UUID().uuidString).kucult-aktar")
+            let temp = ext.isEmpty ? baseTemp : baseTemp.appendingPathExtension(ext)
+            try fm.moveItem(at: produced, to: temp)
+            ready = temp
+            transfer = temp
+        }
+        defer {
+            if let transfer, fm.fileExists(atPath: transfer.path) {
+                try? fm.removeItem(at: transfer)
+            }
+        }
+
         placement.lock()
         defer { placement.unlock() }
         let logical = placeAs ?? src
-        let srcAttrs = try? fm.attributesOfItem(atPath: src.path)
+        let srcAttrs = try? fm.attributesOfItem(atPath: src.resolvingSymlinksInPath().path)
         let base = logical.deletingPathExtension().lastPathComponent
-        let ext = produced.pathExtension
+        let ext = ready.pathExtension
         let dst: URL
         var trashed: URL?
         switch o.outputPlace {
         case .replace:
             // Önce yanına taşı, sonra eskisini Çöp'e at; çöpe atma olmazsa yeni dosyayı geri al.
             // Yeniden küçültmede eskisi önceki çıktıdır; orijinal zaten Çöp'tedir ve orada kalır.
-            let staged = uniqueURL(dir, base + ".kucult-gecici", ext)
-            try fm.moveItem(at: produced, to: staged)
+            let staged = uniqueURL(dir, "." + base + ".kucult-gecici", ext)
+            try fm.moveItem(at: ready, to: staged)
             let old = replacing ?? (placeAs == nil ? src : nil)
             if let old, fm.fileExists(atPath: old.path) {
                 var result: NSURL?
@@ -166,13 +237,21 @@ enum Engine {
                 trashed = result as URL?
             }
             dst = uniqueURL(dir, base, ext)
-            try fm.moveItem(at: staged, to: dst)
-        case .folder where dir.standardizedFileURL.path != logical.deletingLastPathComponent().standardizedFileURL.path:
+            do {
+                try fm.moveItem(at: staged, to: dst)
+            } catch {
+                if let t = trashed, let old, !fm.fileExists(atPath: old.path) {
+                    try? fm.moveItem(at: t, to: old)
+                }
+                try? fm.removeItem(at: staged)
+                throw Failure("Yeni dosya yerine taşınamadı: \(error.localizedDescription)")
+            }
+        case .folder where dir.resolvingSymlinksInPath().standardizedFileURL.path != logical.deletingLastPathComponent().resolvingSymlinksInPath().standardizedFileURL.path:
             dst = uniqueURL(dir, base, ext)
-            try fm.moveItem(at: produced, to: dst)
+            try fm.moveItem(at: ready, to: dst)
         default:
             dst = uniqueURL(dir, base + o.cleanSuffix, ext)
-            try fm.moveItem(at: produced, to: dst)
+            try fm.moveItem(at: ready, to: dst)
         }
 
         // Fotoğraflar tarihe göre sıralanınca yerleri değişmesin

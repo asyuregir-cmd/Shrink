@@ -5,7 +5,7 @@ import SwiftUI
 final class Job: ObservableObject, Identifiable {
     enum State: Equatable {
         case waiting
-        case working(Double)       // -1: süresi belirsiz
+        case working(Double, String? = nil)       // -1: süresi belirsiz
         case done(URL, Int64, notes: [String], warning: Bool)
         case notSmaller
         case skipped(String)
@@ -13,12 +13,24 @@ final class Job: ObservableObject, Identifiable {
         case cancelled
     }
 
+    struct CachedOutput {
+        let dir: URL
+        let produced: Produced
+        let options: Options
+        let sourceSize: Int64
+        let sourceMtime: Date?
+    }
+
     let id = UUID()
     let url: URL
     let kind: Kind
     let size: Int64
+    let icon: NSImage
+    let relativeSubdir: String?
     @Published var state: State = .waiting
     @Published var estimate: EstimateState = .none
+    private(set) var cachedEstimate: CachedOutput?
+    nonisolated(unsafe) private var cacheDirToDelete: URL?
     /// Son başarılı çıktı
     var lastOutput: URL?
     /// "Orijinalin yerine" ile orijinalin yerine yazılmış son çıktı; sonraki "yerine" çalıştırması bunu değiştirir
@@ -28,10 +40,30 @@ final class Job: ObservableObject, Identifiable {
     /// Küçültmenin okuyacağı dosya
     var source: URL { trashedOriginal ?? url }
 
-    init(url: URL, kind: Kind, size: Int64? = nil) {
+    init(url: URL, kind: Kind, size: Int64? = nil, relativeSubdir: String? = nil) {
         self.url = url
         self.kind = kind
         self.size = size ?? Engine.fileSize(url)
+        self.icon = NSWorkspace.shared.icon(forFile: url.path)
+        self.relativeSubdir = relativeSubdir
+    }
+
+    deinit {
+        if let dir = cacheDirToDelete {
+            try? FileManager.default.removeItem(at: dir)
+        }
+    }
+
+    func setCache(_ cache: CachedOutput?) {
+        if let oldDir = cacheDirToDelete, oldDir != cache?.dir {
+            try? FileManager.default.removeItem(at: oldDir)
+        }
+        cachedEstimate = cache
+        cacheDirToDelete = cache?.dir
+    }
+
+    func clearCache() {
+        setCache(nil)
     }
 
     var isPending: Bool {
@@ -44,20 +76,44 @@ final class Job: ObservableObject, Identifiable {
 
 @MainActor
 final class Store: ObservableObject {
+    struct AddedKindsEvent: Equatable {
+        var id = 0
+        var kinds: Set<Kind> = []
+    }
+
     static let shared = Store()
 
     @Published var jobs: [Job] = []
     @Published var running = false
     @Published var notice: String?
+    /// Yeni eklenen dosya türleri; ayar paneli yalnızca yeni eklenen türlerin bölümünü açar
+    @Published private(set) var addedKindsEvent = AddedKindsEvent()
     /// Klasör taranırken bulunan dosya sayısı; tarama yokken nil
     @Published var adding: Int?
     private var activeScans = 0
     /// Çalıştırma bittiğinde tarama sürüyorsa, tarama bitince bekleyenler işlenir
     private var resumeAfterScan = false
+    private var knownPaths: Set<String> = []
     @Published var options: Options {
         didSet {
             if saveOptions, let data = try? JSONEncoder().encode(options) { UserDefaults.standard.set(data, forKey: "ayarlar") }
-            if options != oldValue { scheduleEstimates(all: true) }
+            guard options != oldValue else { return }
+            var clearedComputing = false
+            var needsEstimate = false
+            for job in jobs {
+                if options.affectsCompression(of: job.kind, comparedTo: oldValue) {
+                    job.clearCache()
+                }
+                if job.state == .waiting && options.affectsEstimate(of: job.kind, comparedTo: oldValue) {
+                    if job.estimate == .computing { clearedComputing = true }
+                    job.estimate = .none
+                    needsEstimate = true
+                }
+            }
+            if clearedComputing { cancelEstimates() }
+            if needsEstimate || jobs.contains(where: { $0.state == .waiting && $0.estimate == .none }) {
+                scheduleEstimates()
+            }
         }
     }
     /// Tahminler hesaplanırken true
@@ -76,7 +132,7 @@ final class Store: ObservableObject {
     private let sleepGuard = SleepGuard()
     /// Sınama için: uyku engeli açık mı
     var sleepBlocked: Bool { sleepGuard.isActive }
-    /// Bu çalıştırmadaki işler; Dock rozetindeki ortalama ilerleme bunlardan hesaplanır
+    /// Bu çalıştırmadaki işler; Dock rozetindeki ortalama ilerleme ve bitiş özeti bunlardan hesaplanır
     private var runJobs: [Job] = []
 
     private init() {
@@ -91,6 +147,15 @@ final class Store: ObservableObject {
 
     // MARK: Liste
 
+    private func pathKey(_ url: URL) -> String {
+        url.resolvingSymlinksInPath().standardizedFileURL.path
+    }
+
+    private nonisolated static func modificationDate(of url: URL) -> Date? {
+        let resolved = url.resolvingSymlinksInPath()
+        return (try? FileManager.default.attributesOfItem(atPath: resolved.path)[.modificationDate]) as? Date
+    }
+
     /// Dosya ve klasörleri arka planda tarar; bulunanlar 200'lük gruplar hâlinde listeye eklenir.
     func add(_ urls: [URL]) {
         guard !urls.isEmpty else { return }
@@ -100,7 +165,7 @@ final class Store: ObservableObject {
 
         Task.detached(priority: .userInitiated) {
             let fm = FileManager.default
-            var batch: [(URL, Kind, Int64)] = []
+            var batch: [(URL, Kind, Int64, String?)] = []
             var unsupported = 0, added = 0
 
             func flush() async {
@@ -109,11 +174,11 @@ final class Store: ObservableObject {
                 let n = await MainActor.run { self.append(items) }
                 added += n
             }
-            func consider(_ url: URL, fromFolder: Bool) async {
+            func consider(_ url: URL, fromFolder: Bool, relativeSubdir: String?) async {
                 guard let kind = Kind.of(url) else { if !fromFolder { unsupported += 1 }; return }
                 // Klasör eklenirken daha önce üretilmiş çıktılar atlanır
                 if fromFolder, current.isOutputName(url.deletingPathExtension().lastPathComponent) { return }
-                batch.append((url, kind, Engine.fileSize(url)))
+                batch.append((url, kind, Engine.fileSize(url), relativeSubdir))
                 if batch.count >= 200 { await flush() }
             }
 
@@ -121,15 +186,24 @@ final class Store: ObservableObject {
                 var isDir: ObjCBool = false
                 guard fm.fileExists(atPath: url.path, isDirectory: &isDir) else { continue }
                 if isDir.boolValue {
+                    let rootComponents = url.standardizedFileURL.pathComponents
                     let walker = fm.enumerator(at: url, includingPropertiesForKeys: [.isRegularFileKey],
                                                options: [.skipsHiddenFiles, .skipsPackageDescendants])
                     while let item = walker?.nextObject() as? URL {
                         if (try? item.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true {
-                            await consider(item, fromFolder: true)
+                            let parentComponents = item.deletingLastPathComponent().standardizedFileURL.pathComponents
+                            let rel: String?
+                            if parentComponents.starts(with: rootComponents) {
+                                let parts = parentComponents.dropFirst(rootComponents.count)
+                                rel = parts.isEmpty ? nil : parts.joined(separator: "/")
+                            } else {
+                                rel = nil
+                            }
+                            await consider(item, fromFolder: true, relativeSubdir: rel)
                         }
                     }
                 } else {
-                    await consider(url, fromFolder: false)
+                    await consider(url, fromFolder: false, relativeSubdir: nil)
                 }
             }
             await flush()
@@ -140,7 +214,9 @@ final class Store: ObservableObject {
                     self.adding = nil
                     if self.resumeAfterScan {
                         self.resumeAfterScan = false
-                        self.start(retryFailed: false)
+                        if self.jobs.contains(where: { $0.state == .waiting }) {
+                            self.start(retryFailed: false)
+                        }
                     }
                 }
                 self.notice = u > 0 ? "\(u) dosya desteklenmediği için eklenmedi."
@@ -150,17 +226,19 @@ final class Store: ObservableObject {
     }
 
     /// Listede olmayanları ekler, eklenen sayısını döndürür.
-    private func append(_ items: [(URL, Kind, Int64)]) -> Int {
-        var known = Set(jobs.map { $0.url.standardizedFileURL.path })
+    private func append(_ items: [(URL, Kind, Int64, String?)]) -> Int {
         var fresh: [Job] = []
-        for (url, kind, size) in items {
-            let path = url.standardizedFileURL.path
-            guard known.insert(path).inserted else { continue }
-            fresh.append(Job(url: url, kind: kind, size: size))
+        for (url, kind, size, rel) in items {
+            let key = pathKey(url)
+            guard knownPaths.insert(key).inserted else { continue }
+            fresh.append(Job(url: url, kind: kind, size: size, relativeSubdir: rel))
         }
         jobs.append(contentsOf: fresh)
         if adding != nil { adding = (adding ?? 0) + fresh.count }
-        if !fresh.isEmpty { scheduleEstimates() }
+        if !fresh.isEmpty {
+            addedKindsEvent = AddedKindsEvent(id: addedKindsEvent.id + 1, kinds: Set(fresh.map(\.kind)))
+            scheduleEstimates()
+        }
         return fresh.count
     }
 
@@ -187,16 +265,56 @@ final class Store: ObservableObject {
     }
 
     func remove(_ job: Job) {
-        guard !(running && { if case .working = job.state { return true }; return false }()) else { return }
-        jobs.removeAll { $0.id == job.id }
+        remove(ids: [job.id])
+    }
+
+    func remove(ids: Set<UUID>) {
+        guard !ids.isEmpty else { return }
+        let removed = jobs.filter { ids.contains($0.id) && !(running && isWorking($0)) }
+        guard !removed.isEmpty else { return }
+        let removedIDs = Set(removed.map(\.id))
+        var interruptedComputing = false
+        for job in removed {
+            if job.estimate == .computing { interruptedComputing = true }
+            job.clearCache()
+            knownPaths.remove(pathKey(job.url))
+        }
+        jobs.removeAll { removedIDs.contains($0.id) }
+        runJobs.removeAll { removedIDs.contains($0.id) }
+        if interruptedComputing {
+            cancelEstimates()
+            if jobs.contains(where: { $0.state == .waiting && $0.estimate == .none }) {
+                scheduleEstimates()
+            }
+        }
     }
 
     func clear() {
-        if running { jobs.removeAll { !$0.isPending && !isWorking($0) } } else { jobs.removeAll() }
+        if running {
+            let removable = jobs.filter { !$0.isPending && !isWorking($0) }
+            let removableIDs = Set(removable.map(\.id))
+            for job in removable {
+                job.clearCache()
+                knownPaths.remove(pathKey(job.url))
+            }
+            jobs.removeAll { removableIDs.contains($0.id) }
+            runJobs.removeAll { removableIDs.contains($0.id) }
+        } else {
+            cancelEstimates()
+            for job in jobs { job.clearCache() }
+            jobs.removeAll()
+            runJobs.removeAll()
+            knownPaths.removeAll()
+        }
         notice = nil
     }
 
-    private func isWorking(_ job: Job) -> Bool {
+    func clearAllCaches() {
+        cancelEstimates()
+        for job in jobs { job.clearCache() }
+    }
+
+    func isWorking(_ job: Job) -> Bool {
         if case .working = job.state { return true }
         return false
     }
@@ -205,9 +323,11 @@ final class Store: ObservableObject {
 
     var pendingCount: Int { jobs.filter(\.isPending).count }
 
-    var totals: (before: Int64, after: Int64, count: Int) {
+    var totals: (before: Int64, after: Int64, count: Int) { totals(for: jobs) }
+
+    private func totals(for list: [Job]) -> (before: Int64, after: Int64, count: Int) {
         var before: Int64 = 0, after: Int64 = 0, count = 0
-        for job in jobs {
+        for job in list {
             switch job.state {
             case .done(_, let size, _, _): before += job.size; after += size; count += 1
             case .notSmaller: before += job.size; after += job.size; count += 1
@@ -215,6 +335,17 @@ final class Store: ObservableObject {
             }
         }
         return (before, after, count)
+    }
+
+    var runProgress: (done: Int, total: Int) {
+        var done = 0
+        for job in runJobs {
+            switch job.state {
+            case .waiting, .working: break
+            default: done += 1
+            }
+        }
+        return (done, runJobs.count)
     }
 
     /// `retryFailed` kapalıyken yalnızca bekleyenler işlenir (çalışırken eklenen dosyalar için).
@@ -261,7 +392,7 @@ final class Store: ObservableObject {
             for job in self.jobs where job.state == .waiting && flag.isSet { job.state = .cancelled }
             self.running = false
             // Çalışırken eklenen dosyalar sırada kalmasın; tarama sürüyorsa bitince devam edilir
-            if !flag.isSet, self.jobs.contains(where: { $0.state == .waiting }) {
+            if !flag.isSet, (self.jobs.contains(where: { $0.state == .waiting }) || self.adding != nil) {
                 if self.adding == nil {
                     self.start(retryFailed: false)
                 } else {
@@ -272,8 +403,12 @@ final class Store: ObservableObject {
                 return
             }
             self.sleepGuard.end()
-            let t = self.totals
-            Finish.announce(count: t.count, saved: t.before - t.after)
+            if flag.isSet {
+                Finish.badge(nil)
+                return
+            }
+            let rt = self.totals(for: self.runJobs)
+            Finish.announce(count: rt.count, saved: rt.before - rt.after)
         }
     }
 
@@ -289,48 +424,101 @@ final class Store: ObservableObject {
         FileManager.default.fileExists(atPath: job.source.path)
     }
 
-    /// Bitmiş ya da "zaten küçük" satırı, şimdiki ayarlarla yeniden küçültülmek üzere sıraya alır.
+    var rerunnableCount: Int {
+        jobs.filter {
+            switch $0.state {
+            case .waiting, .working: return false
+            default: return canRerun($0)
+            }
+        }.count
+    }
+
+    /// Bitmiş, atlanmış ya da hatalı satırı şimdiki ayarlarla yeniden küçültülmek üzere sıraya alır.
     /// Her zaman orijinalden çalışılır; önceki çıktı silinmez.
     func rerun(_ job: Job) {
         switch job.state {
-        case .done, .notSmaller: break
-        default: return
+        case .waiting, .working: return
+        default: break
         }
         guard canRerun(job) else { return }
+        job.clearCache()
         job.state = .waiting
         job.estimate = .none
         objectWillChange.send()
         scheduleEstimates()
     }
 
+    func rerunAll() {
+        guard !running else { return }
+        var changed = false
+        for job in jobs {
+            switch job.state {
+            case .waiting, .working: continue
+            default: break
+            }
+            guard canRerun(job) else { continue }
+            job.clearCache()
+            job.state = .waiting
+            job.estimate = .none
+            changed = true
+        }
+        if changed {
+            objectWillChange.send()
+            scheduleEstimates()
+        }
+    }
+
     // MARK: Tahmin
+
+    private var totalCachedBytes: Int64 {
+        jobs.reduce(0) { $0 + ($1.cachedEstimate.map { Engine.fileSize($0.produced.url) } ?? 0) }
+    }
 
     /// Ayar değişince bekleyen bütün satırların, dosya eklenince ya da yeniden sıraya alınınca yalnızca
     /// tahmini olmayan satırların tahmini yarım saniye sonra hesaplanır.
     func scheduleEstimates(all: Bool = false) {
         cancelEstimates()
         guard !running else { return }
+        if all { jobs.filter { $0.state == .waiting }.forEach { $0.estimate = .none } }
+        guard jobs.contains(where: { $0.state == .waiting && $0.estimate == .none }) else { return }
         estimateGeneration += 1
         let generation = estimateGeneration
         let flag = CancelFlag()
         estimateFlag = flag
         let opts = options
-        if all { jobs.filter { $0.state == .waiting }.forEach { $0.estimate = .none } }
         estimating = true
         estimateTask = Task { @MainActor in
             try? await Task.sleep(for: .milliseconds(500))
             guard generation == self.estimateGeneration else { return }
-            for job in self.jobs where job.state == .waiting && job.estimate == .none {
+            for job in self.jobs where self.jobs.contains(where: { $0 === job }) && job.state == .waiting && job.estimate == .none {
                 guard generation == self.estimateGeneration else { return }
                 job.estimate = .computing
                 self.estimateRuns += 1
                 let (url, kind) = (job.source, job.kind)
+                let srcSize = Engine.fileSize(url)
+                let srcMtime = Self.modificationDate(of: url)
                 let result = try? await Task.detached(priority: .utility) {
-                    try await Engine.estimate(url, kind: kind, options: opts, cancel: flag)
+                    try await Engine.estimateCaching(url, kind: kind, options: opts, cancel: flag)
                 }.value
                 // Bu arada yeni bir hesaplama başladıysa sonucu o yazar
-                guard generation == self.estimateGeneration else { return }
-                job.estimate = result.map { .value($0) } ?? .unavailable
+                guard generation == self.estimateGeneration, self.jobs.contains(where: { $0 === job }), job.state == .waiting else {
+                    if let dir = result?.cached?.dir { try? FileManager.default.removeItem(at: dir) }
+                    if generation != self.estimateGeneration { return }
+                    continue
+                }
+                if let res = result {
+                    job.estimate = .value(res.estimate)
+                    if let c = res.cached {
+                        if self.totalCachedBytes + Engine.fileSize(c.produced.url) <= 512_000_000 {
+                            job.setCache(Job.CachedOutput(dir: c.dir, produced: c.produced, options: opts,
+                                                          sourceSize: srcSize, sourceMtime: srcMtime))
+                        } else {
+                            try? FileManager.default.removeItem(at: c.dir)
+                        }
+                    }
+                } else {
+                    job.estimate = .unavailable
+                }
             }
             self.estimating = false
         }
@@ -355,21 +543,38 @@ final class Store: ObservableObject {
         // Sıradayken listeden kaldırılan dosya işlenmez
         guard jobs.contains(where: { $0 === job }) else { return }
         guard !flag.isSet else { job.state = .cancelled; return }
-        job.state = .working(job.kind == .pdf && opts.pdfMode == .smart || job.kind == .image ? -1 : 0)
+        job.state = .working(job.kind == .pdf && opts.pdfMode == .smart || job.kind == .image ? -1 : 0, nil)
         let url = job.source, kind = job.kind
         let placeAs = job.trashedOriginal != nil ? job.url : nil
         // Önceki çıktı yalnızca orijinal zaten Çöp'teyse (önceki çalıştırma da "yerine" idiyse) değiştirilir
         let replacing = opts.outputPlace == .replace && job.trashedOriginal != nil ? job.inPlaceOutput : nil
+        var precomputed: Produced?
+        if let c = job.cachedEstimate,
+           !opts.affectsCompression(of: kind, comparedTo: c.options),
+           Engine.fileSize(url) == c.sourceSize,
+           Self.modificationDate(of: url) == c.sourceMtime {
+            precomputed = c.produced
+        }
+        let relativeSubdir = job.relativeSubdir
         let throttle = Throttle()
+        defer { job.clearCache() }
         do {
             let outcome = try await Task.detached(priority: .userInitiated) {
-                try await Engine.process(url, kind: kind, options: opts, cancel: flag, placeAs: placeAs, replacing: replacing) { p in
-                    guard p < 0 || throttle.allow() else { return }
-                    Task { @MainActor in
-                        if case .working = job.state { job.state = .working(p) }
-                        self.updateBadge()
-                    }
-                }
+                try await Engine.process(url, kind: kind, options: opts, cancel: flag,
+                                         placeAs: placeAs, replacing: replacing,
+                                         relativeSubdir: relativeSubdir, precomputed: precomputed,
+                                         status: { detail in
+                                             Task { @MainActor in
+                                                 if case .working(let p, _) = job.state { job.state = .working(p, detail) }
+                                             }
+                                         },
+                                         progress: { p in
+                                             guard p < 0 || throttle.allow() else { return }
+                                             Task { @MainActor in
+                                                 if case .working(_, let detail) = job.state { job.state = .working(p, detail) }
+                                                 self.updateBadge()
+                                             }
+                                         })
             }.value
             job.state = .done(outcome.url, Engine.fileSize(outcome.url), notes: outcome.notes, warning: outcome.warning)
             job.lastOutput = outcome.url
@@ -396,7 +601,7 @@ final class Store: ObservableObject {
         let sum = runJobs.reduce(0.0) { acc, job in
             switch job.state {
             case .waiting: return acc
-            case .working(let p): return acc + max(0, p)
+            case .working(let p, _): return acc + max(0, p)
             default: return acc + 1
             }
         }

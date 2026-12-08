@@ -19,7 +19,7 @@ URET="$T/uret"; INCELE="$T/incele"
 GECEN=0; TOPLAM=0; N=0; S=""
 
 print "Derleniyor → $T"
-"$HERE/build.sh" --no-install "$T/Küçült.app" > "$T/derleme.log" 2>&1 || { print "Derleme başarısız: $T/derleme.log"; exit 1; }
+"$HERE/build.sh" --test --no-install "$T/Küçült.app" > "$T/derleme.log" 2>&1 || { print "Derleme başarısız: $T/derleme.log"; exit 1; }
 swiftc -O "$HERE/tests/uret.swift" -o "$URET" 2>> "$T/derleme.log" || { print "uret derlenemedi"; exit 1; }
 swiftc -O "$HERE/tests/incele.swift" -o "$INCELE" 2>> "$T/derleme.log" || { print "incele derlenemedi"; exit 1; }
 print "Deneme dosyaları üretiliyor"
@@ -318,6 +318,24 @@ check "silinen orijinal için doğru mesaj" "grep -q '^KU_RERUN_NEDEN=Orijinal b
 yeni buyuk.png
 /usr/bin/time -l "$KU" --cli --opts '{"imageMaxSide":0}' buyuk.png > son.txt 2> zaman.txt
 check "büyük fotoğraf gibi PNG'de bellek sınırlı (< 500 MB)" '(( $(awk "/maximum resident/ {print \$1}" zaman.txt) < 500000000 ))'
+
+print "Yeni düzeltmeler"
+yeni imzali.docx sifreli.docx null-imza.pdf dpi.png genis.png foto.jpg duz.pdf
+cli imzali.docx sifreli.docx null-imza.pdf
+check "imzalı docx atlandı" "grep -q '^ATLANDI	imzali.docx	İmzalı Office belgesi' son.txt"
+check "şifreli docx atlandı" "grep -q '^ATLANDI	sifreli.docx	Şifreli Office belgesi' son.txt"
+check "/V null imza alanı işlenir" "grep -q '^TAMAM	null-imza.pdf' son.txt"
+cli dpi.png
+check "paletli PNG pHYs korur" '[[ $(incele dpi-kucuk.png palette) == 1 && $(incele dpi-kucuk.png phys) == 1 ]]'
+cli --opts '{"imageMaxSide":0}' genis.png
+check "2560x1600 PNG düzgün paletlenir" '[[ $(incele genis-kucuk.png palette) == 1 ]]'
+ln -s foto.jpg foto-bag.jpg
+cli foto-bag.jpg
+check "sembolik bağ (symlink) küçültülür" "grep -q '^TAMAM	foto-bag.jpg' son.txt"
+check "eksik CLI parametresi çökmeden 2 döner" '"$KU" --cli --level > /dev/null 2>&1; [[ $? -eq 2 ]]'
+HEDEF_MB=$(LC_ALL=C awk "BEGIN {printf \"%.2f\", $(boyut duz.pdf) * 0.95 / 1000000}")
+cli --opts "{\"pdfUseTarget\":true,\"pdfTargetMB\":$HEDEF_MB,\"pdfDPI\":200,\"suffix\":\"-yakin\"}" duz.pdf
+check "akıllı PDF hedefe yakın boyutta başarılı" "grep -q '^TAMAM	duz.pdf' son.txt"
 
 # --- sınamalar sonu ---
 # Yalnızca sınamaların Çöp'e attığı dosyalar, yalnızca ~/.Trash altındaysa silinir

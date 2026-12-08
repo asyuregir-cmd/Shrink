@@ -27,8 +27,13 @@ enum Finish {
     @MainActor
     static func announce(count: Int, saved: Int64) {
         NSApp.dockTile.badgeLabel = nil
+        guard count > 0 else { return }
         guard !NSApp.isActive else { NSSound(named: "Glass")?.play(); return }
         NSApp.requestUserAttention(.informationalRequest)
+        guard Bundle.main.bundleIdentifier != nil else {
+            NSSound(named: "Glass")?.play()
+            return
+        }
         let center = UNUserNotificationCenter.current()
         center.requestAuthorization(options: [.alert, .sound]) { granted, _ in
             guard granted else {

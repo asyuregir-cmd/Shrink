@@ -33,9 +33,14 @@ func cgImage(_ img: CIImage, space: CGColorSpace = CGColorSpace(name: CGColorSpa
     ci.createCGImage(img, from: img.extent, format: .RGBA8, colorSpace: space)!
 }
 
-func writeImage(_ img: CGImage, _ url: URL, _ type: UTType, quality: Double = 0.95) {
+func writeImage(_ img: CGImage, _ url: URL, _ type: UTType, quality: Double = 0.95, dpi: Int? = nil) {
     let d = CGImageDestinationCreateWithURL(url as CFURL, type.identifier as CFString, 1, nil)!
-    CGImageDestinationAddImage(d, img, [kCGImageDestinationLossyCompressionQuality: quality] as CFDictionary)
+    var props: [CFString: Any] = [kCGImageDestinationLossyCompressionQuality: quality]
+    if let dpi {
+        props[kCGImagePropertyDPIWidth] = dpi
+        props[kCGImagePropertyDPIHeight] = dpi
+    }
+    CGImageDestinationAddImage(d, img, props as CFDictionary)
     precondition(CGImageDestinationFinalize(d), "görsel yazılamadı: \(url.lastPathComponent)")
 }
 
@@ -57,8 +62,8 @@ func drawn(_ w: Int, _ h: Int, alpha: Bool, space: CGColorSpace = CGColorSpace(n
 }
 
 /// Ekran görüntüsü benzeri: renkli kutular ve kenarları yumuşatılmış yazı satırları; alfa kanalı var ama tamamen opak.
-func screenshot(space: CGColorSpace = CGColorSpace(name: CGColorSpace.sRGB)!, gradient: Bool = false) -> CGImage {
-    drawn(2400, 1600, alpha: false, space: space) { c in
+func screenshot(w: Int = 2400, h: Int = 1600, space: CGColorSpace = CGColorSpace(name: CGColorSpace.sRGB)!, gradient: Bool = false) -> CGImage {
+    drawn(w, h, alpha: false, space: space) { c in
         if gradient {
             // Masaüstü resmi gibi yumuşak geçiş: görüntünün ~1/9'u
             let g = CGGradient(colorsSpace: space, colors: [CGColor(red: 0.1, green: 0.3, blue: 0.7, alpha: 1),
@@ -362,7 +367,7 @@ func writeHDR(_ url: URL, heic: Bool, w: Int = 2000, h: Int = 1500) {
 
 // MARK: PDF
 
-enum SigKind { case none, signed, signedNested, empty }
+enum SigKind { case none, signed, signedNested, empty, nullValue }
 
 /// Elle yazılmış tek sayfalık PDF: sayfada bir JPEG ve isteğe bağlı imza alanı.
 /// zlib akışı (FlateDecode): ham DEFLATE + başlık + Adler-32.
@@ -406,6 +411,7 @@ func writeHandPDF(_ url: URL, jpeg: Data, pw: Int, ph: Int, sig: SigKind, flate:
     case .none: objs.append(s("<< >>"))
     case .signed: objs.append(s("<< /Type /Annot /Subtype /Widget /FT /Sig /T (imza) \(rect) /V 9 0 R >>"))
     case .empty: objs.append(s("<< /Type /Annot /Subtype /Widget /FT /Sig /T (imza) \(rect) >>"))
+    case .nullValue: objs.append(s("<< /Type /Annot /Subtype /Widget /FT /Sig /T (imza) \(rect) /V null >>"))
     case .signedNested: objs.append(s("<< /Type /Annot /Subtype /Widget /Parent 8 0 R \(rect) /V 9 0 R >>"))
     }
     objs.append(s("<< /FT /Sig /T (ust) /Kids [7 0 R] >>"))
@@ -501,22 +507,15 @@ let makers: [(String, () -> Void)] = [
         let d = PDFDocument(url: u("tarama.pdf"))!
         precondition(d.write(to: u("sifreli.pdf"), withOptions: [.userPasswordOption: "x", .ownerPasswordOption: "y"]))
     }),
-    ("belge.docx", {
-        let t = dir.appendingPathComponent(".docx-\(UUID().uuidString)")
-        for sub in ["_rels", "word/_rels", "word/media"] { try! fm.createDirectory(at: t.appendingPathComponent(sub), withIntermediateDirectories: true) }
-        writeImage(cgImage(photoImage(4032, 3024)), t.appendingPathComponent("word/media/image1.jpeg"), .jpeg)
-        writeImage(screenshot(), t.appendingPathComponent("word/media/image2.png"), .png)
-        let files: [String: String] = [
-            "[Content_Types].xml": #"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Default Extension="jpeg" ContentType="image/jpeg"/><Default Extension="png" ContentType="image/png"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#,
-            "_rels/.rels": #"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#,
-            "word/_rels/document.xml.rels": #"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId5" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/image1.jpeg"/></Relationships>"#,
-            "word/document.xml": #"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Deneme belgesi</w:t></w:r></w:p></w:body></w:document>"#,
-        ]
-        for (name, body) in files { try! body.write(to: t.appendingPathComponent(name), atomically: true, encoding: .utf8) }
-        try? fm.removeItem(at: u("belge.docx"))
-        run("/usr/bin/zip", ["-q", "-r", "-X", u("belge.docx").path, "."], cwd: t)
-        try! fm.removeItem(at: t)
+    ("belge.docx", { makeDocx(u("belge.docx")) }),
+    ("imzali.docx", { makeDocx(u("imzali.docx"), signed: true) }),
+    ("sifreli.docx", {
+        let bytes: [UInt8] = [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1] + [UInt8](repeating: 0, count: 504)
+        try! Data(bytes).write(to: u("sifreli.docx"))
     }),
+    ("null-imza.pdf", { writeHandPDF(u("null-imza.pdf"), jpeg: jpegData(cgImage(photoImage(2000, 1500))), pw: 2000, ph: 1500, sig: .nullValue) }),
+    ("dpi.png", { writeImage(screenshot(), u("dpi.png"), .png, dpi: 144) }),
+    ("genis.png", { writeImage(screenshot(w: 2560, h: 1600), u("genis.png"), .png) }),
     ("ses.wav", {
         let f = AVAudioFormat(standardFormatWithSampleRate: 44100, channels: 2)!
         let file = try! AVAudioFile(forWriting: u("ses.wav"), settings: [AVFormatIDKey: kAudioFormatLinearPCM, AVSampleRateKey: 44100,
@@ -527,6 +526,28 @@ let makers: [(String, () -> Void)] = [
         try! file.write(from: buf)
     }),
 ]
+
+func makeDocx(_ url: URL, signed: Bool = false) {
+    let t = dir.appendingPathComponent(".docx-\(UUID().uuidString)")
+    var dirs = ["_rels", "word/_rels", "word/media"]
+    if signed { dirs.append("_xmlsignatures") }
+    for sub in dirs { try! fm.createDirectory(at: t.appendingPathComponent(sub), withIntermediateDirectories: true) }
+    writeImage(cgImage(photoImage(4032, 3024)), t.appendingPathComponent("word/media/image1.jpeg"), .jpeg)
+    writeImage(screenshot(), t.appendingPathComponent("word/media/image2.png"), .png)
+    var files: [String: String] = [
+        "[Content_Types].xml": #"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Default Extension="jpeg" ContentType="image/jpeg"/><Default Extension="png" ContentType="image/png"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#,
+        "_rels/.rels": #"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#,
+        "word/_rels/document.xml.rels": #"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId5" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/image1.jpeg"/></Relationships>"#,
+        "word/document.xml": #"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Deneme belgesi</w:t></w:r></w:p></w:body></w:document>"#,
+    ]
+    if signed {
+        files["_xmlsignatures/sig1.xml"] = #"<?xml version="1.0" encoding="UTF-8"?><Signature xmlns="http://www.w3.org/2000/09/xmldsig#"/>"#
+    }
+    for (name, body) in files { try! body.write(to: t.appendingPathComponent(name), atomically: true, encoding: .utf8) }
+    try? fm.removeItem(at: url)
+    run("/usr/bin/zip", ["-q", "-r", "-X", url.path, "."], cwd: t)
+    try! fm.removeItem(at: t)
+}
 
 let wanted = Set(args.dropFirst())
 for (name, make) in makers where wanted.isEmpty || wanted.contains(name) {

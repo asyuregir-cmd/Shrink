@@ -17,6 +17,13 @@ func fourcc(_ v: FourCharCode) -> String {
 // Görev 2'deki PDFCompressor.signatureState ile aynı mantık; incele bağımsız derlendiği için kopyadır.
 func isSigned(_ doc: CGPDFDocument) -> Bool {
     guard let catalog = doc.catalog else { return false }
+    var perms: CGPDFDictionaryRef?
+    if CGPDFDictionaryGetDictionary(catalog, "Perms", &perms), let perms {
+        var ref: CGPDFDictionaryRef?
+        if CGPDFDictionaryGetDictionary(perms, "DocMDP", &ref) || CGPDFDictionaryGetDictionary(perms, "UR3", &ref) {
+            return true
+        }
+    }
     var form: CGPDFDictionaryRef?
     guard CGPDFDictionaryGetDictionary(catalog, "AcroForm", &form), let form else { return false }
     var fields: CGPDFArrayRef?
@@ -28,7 +35,7 @@ func isSigned(_ doc: CGPDFDocument) -> Bool {
             var ft: UnsafePointer<CChar>?
             let sig = CGPDFDictionaryGetName(f, "FT", &ft) ? String(cString: ft!) == "Sig" : inheritedSig
             var v: CGPDFObjectRef?
-            if sig, CGPDFDictionaryGetObject(f, "V", &v) { return true }
+            if sig, CGPDFDictionaryGetObject(f, "V", &v), let v, CGPDFObjectGetType(v) == .dictionary { return true }
             var kids: CGPDFArrayRef?
             if CGPDFDictionaryGetArray(f, "Kids", &kids), let kids, walk(kids, inheritedSig: sig) { return true }
         }
@@ -61,7 +68,8 @@ if let src = CGImageSourceCreateWithURL(url as CFURL, nil), CGImageSourceGetCoun
     let exif = p[kCGImagePropertyExifDictionary] as? [CFString: Any]
     print("pw=\(p[kCGImagePropertyPixelWidth]!) ph=\(p[kCGImagePropertyPixelHeight]!) type=\(CGImageSourceGetType(src)! as String)"
           + " gainmap=\(gain ? 1 : 0) palette=\(chunks.contains("PLTE") ? 1 : 0) trns=\(chunks.contains("tRNS") ? 1 : 0)"
-          + " iccp=\(chunks.contains("iCCP") ? 1 : 0) exifw=\(exif?[kCGImagePropertyExifPixelXDimension] as? Int ?? 0)")
+          + " iccp=\(chunks.contains("iCCP") ? 1 : 0) phys=\(chunks.contains("pHYs") ? 1 : 0)"
+          + " exifw=\(exif?[kCGImagePropertyExifPixelXDimension] as? Int ?? 0)")
     exit(0)
 }
 

@@ -26,7 +26,32 @@ struct KucultApp: App {
     }
 }
 
+private final class WindowCloseProxy: NSObject, NSWindowDelegate {
+    weak var upstream: NSWindowDelegate?
+    var shouldClose: (NSWindow) -> Bool = { _ in true }
+
+    @objc func windowShouldClose(_ sender: NSWindow) -> Bool {
+        guard shouldClose(sender) else { return false }
+        return upstream?.windowShouldClose?(sender) ?? true
+    }
+
+    override func responds(to aSelector: Selector!) -> Bool {
+        if aSelector == #selector(WindowCloseProxy.windowShouldClose(_:)) { return true }
+        return super.responds(to: aSelector) || (upstream?.responds(to: aSelector) ?? false)
+    }
+
+    override func forwardingTarget(for aSelector: Selector!) -> Any? {
+        if aSelector == #selector(WindowCloseProxy.windowShouldClose(_:)) { return self }
+        if let upstream, upstream.responds(to: aSelector) { return upstream }
+        return super.forwardingTarget(for: aSelector)
+    }
+}
+
 final class AppDelegate: NSObject, NSApplicationDelegate {
+    private var confirmedTerminate = false
+    private var windowProxies: [ObjectIdentifier: WindowCloseProxy] = [:]
+    private var mainWindowObserver: NSObjectProtocol?
+
     func application(_ sender: NSApplication, open urls: [URL]) {
         Task { @MainActor in Store.shared.add(urls) }
     }
@@ -35,20 +60,62 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         MainActor.assumeIsolated {
+            if confirmedTerminate { return .terminateNow }
             let store = Store.shared
             guard store.running else { return .terminateNow }
-            let alert = NSAlert()
-            alert.messageText = "Küçültme sürüyor"
-            alert.informativeText = "Çıkarsanız yarım kalan dosyalar kaydedilmez. Bitenler yerinde kalır."
-            alert.addButton(withTitle: "Devam Et")
-            alert.addButton(withTitle: "Çık")
-            if alert.runModal() == .alertFirstButtonReturn { return .terminateCancel }
+            guard confirmStopWhileRunning() else { return .terminateCancel }
+            confirmedTerminate = true
             store.stop()
             return .terminateNow
         }
     }
 
+    func applicationWillTerminate(_ notification: Notification) {
+        MainActor.assumeIsolated {
+            Store.shared.clearAllCaches()
+        }
+    }
+
+    @MainActor
+    private func confirmStopWhileRunning() -> Bool {
+        let alert = NSAlert()
+        alert.messageText = "Küçültme sürüyor"
+        alert.informativeText = "Çıkarsanız yarım kalan dosyalar kaydedilmez. Bitenler yerinde kalır."
+        alert.addButton(withTitle: "Devam Et")
+        alert.addButton(withTitle: "Çık")
+        return alert.runModal() != .alertFirstButtonReturn
+    }
+
+    private func attachCloseGuard(to window: NSWindow) {
+        guard !(window is NSPanel), !(window.delegate is WindowCloseProxy) else { return }
+        let proxy = WindowCloseProxy()
+        proxy.upstream = window.delegate
+        proxy.shouldClose = { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return true }
+                let store = Store.shared
+                guard store.running else { return true }
+                guard self.confirmStopWhileRunning() else { return false }
+                self.confirmedTerminate = true
+                store.stop()
+                return true
+            }
+        }
+        window.delegate = proxy
+        windowProxies[ObjectIdentifier(window)] = proxy
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
+        NSApp.windows.forEach { attachCloseGuard(to: $0) }
+        mainWindowObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.didBecomeMainNotification, object: nil, queue: .main
+        ) { [weak self] note in
+            if let window = note.object as? NSWindow {
+                self?.attachCloseGuard(to: window)
+            }
+        }
+
+        #if TEST_HOOKS
         // Test için: KU_FILES (":" ile ayrılmış) eklenir, KU_AUTOSTART başlatır,
         // KU_ADD_LATER başlattıktan hemen sonra eklenir (çalışırken ekleme),
         // KU_SNAPSHOT verilirse iş bitince pencere PNG'ye kaydedilip çıkılır.
@@ -144,6 +211,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             NSApp.terminate(nil)
         }
+        #endif
     }
 }
 
@@ -161,11 +229,19 @@ enum CLI {
         var estimateOnly = false
         var cancelAfter: Double?
         var i = 0
+        func nextValue(for flag: String) -> String {
+            guard i + 1 < args.count else {
+                FileHandle.standardError.write(Data("Hata: \(flag) için değer bekleniyor\n".utf8))
+                exit(2)
+            }
+            i += 1
+            return args[i]
+        }
         while i < args.count {
             switch args[i] {
             case "--level":
-                i += 1
-                level = ["hafif": .light, "dengeli": .balanced, "guclu": .strong][args[i]] ?? .balanced
+                let val = nextValue(for: "--level")
+                level = ["hafif": .light, "dengeli": .balanced, "guclu": .strong][val] ?? .balanced
             case "--tanimla":
                 describe = true
             case "--ayar-json":
@@ -173,22 +249,20 @@ enum CLI {
                 printJSON = true
             case "--kayitli":
                 // Uygulama açılışındaki gibi kayıtlı ayar JSON'unu yükler (test.sh için)
-                i += 1
-                savedJSON = args[i]
+                savedJSON = nextValue(for: "--kayitli")
             case "--tahmin":
                 estimateOnly = true
             case "--iptal":
                 // Tahmini verilen saniye sonra iptal eder (test.sh için)
-                i += 1
-                cancelAfter = Double(args[i])
+                cancelAfter = Double(nextValue(for: "--iptal"))
             case "--kalite":
                 // Kayıtlı bir kalite değerinin hangi basamağa yuvarlandığını yazar (test.sh için)
-                i += 1
-                print("kalite=\(VideoQualityStep.nearest(Double(args[i]) ?? 0).title)")
+                let val = nextValue(for: "--kalite")
+                print("kalite=\(VideoQualityStep.nearest(Double(val) ?? 0).title)")
                 exit(0)
             case "--opts":
-                i += 1
-                overrides = (try? JSONSerialization.jsonObject(with: Data(args[i].utf8))) as? [String: Any] ?? [:]
+                let val = nextValue(for: "--opts")
+                overrides = (try? JSONSerialization.jsonObject(with: Data(val.utf8))) as? [String: Any] ?? [:]
             default:
                 files.append(URL(fileURLWithPath: args[i]))
             }
@@ -242,7 +316,7 @@ enum CLI {
                     let after = Engine.fileSize(outcome.url)
                     var line = String(format: "%@\t%@\t%@ → %@\t%%%.0f\t%.1f sn\t%@", outcome.warning ? "UYARI" : "TAMAM",
                                       url.lastPathComponent, Format.bytes(before), Format.bytes(after),
-                                      (1 - Double(after) / Double(before)) * 100, Date().timeIntervalSince(start), outcome.url.path)
+                                      (1 - Double(after) / Double(max(before, 1))) * 100, Date().timeIntervalSince(start), outcome.url.path)
                     if !outcome.notes.isEmpty { line += "\tnot: " + outcome.notes.joined(separator: "; ") }
                     if let t = outcome.trashed { line += "\tçöp: " + t.path }
                     print(line)

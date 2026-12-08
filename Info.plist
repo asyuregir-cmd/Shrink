@@ -32,6 +32,26 @@
         <string>public.folder</string>
       </array>
     </dict>
+    <dict>
+      <key>CFBundleTypeName</key><string>Makrolu Office belgesi</string>
+      <key>CFBundleTypeRole</key><string>Viewer</string>
+      <key>LSHandlerRank</key><string>Alternate</string>
+      <key>CFBundleTypeExtensions</key>
+      <array>
+        <string>docm</string>
+        <string>pptm</string>
+        <string>xlsm</string>
+      </array>
+      <key>LSItemContentTypes</key>
+      <array>
+        <string>com.microsoft.word.docm</string>
+        <string>com.microsoft.powerpoint.pptm</string>
+        <string>com.microsoft.excel.xlsm</string>
+        <string>org.openxmlformats.wordprocessingml.document.macroenabled</string>
+        <string>org.openxmlformats.presentationml.presentation.macroenabled</string>
+        <string>org.openxmlformats.spreadsheetml.sheet.macroenabled</string>
+      </array>
+    </dict>
   </array>
 </dict>
 </plist>

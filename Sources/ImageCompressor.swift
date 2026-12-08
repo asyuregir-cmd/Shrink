@@ -12,9 +12,10 @@ enum ImageCompressor {
             throw Failure("Görüntü açılamadı")
         }
         let srcType = UTType((CGImageSourceGetType(source) as String?) ?? "") ?? .image
+        let count = CGImageSourceGetCount(source)
         // Yalnızca ilk kare kaydedilebildiği için çok kareli dosyalar bozulurdu
-        if CGImageSourceGetCount(source) > 1, !srcType.conforms(to: .heic), !srcType.conforms(to: .heif) {
-            throw Failure(srcType.conforms(to: .tiff) ? "Çok sayfalı TIFF desteklenmiyor" : "Hareketli görsel desteklenmiyor")
+        if count > 1, !srcType.conforms(to: .heic), !srcType.conforms(to: .heif) {
+            throw Skipped(reason: srcType.conforms(to: .tiff) ? "Çok sayfalı TIFF desteklenmiyor" : "Hareketli görsel desteklenmiyor")
         }
         if keepFormat, !srcType.conforms(to: .jpeg), !srcType.conforms(to: .png) {
             throw Failure("Biçim korunamıyor")
@@ -26,6 +27,14 @@ enum ImageCompressor {
         let ph = props[kCGImagePropertyPixelHeight] as? Int ?? 0
         let longSide = max(pw, ph)
         guard longSide > 0 else { throw Failure("Görüntü boyutu okunamadı") }
+        if count > 1, (srcType.conforms(to: .heic) || srcType.conforms(to: .heif)),
+           let p1 = CGImageSourceCopyPropertiesAtIndex(source, 1, nil) as? [CFString: Any] {
+            let w1 = p1[kCGImagePropertyPixelWidth] as? Int ?? 0
+            let h1 = p1[kCGImagePropertyPixelHeight] as? Int ?? 0
+            if max(w1, h1) >= longSide / 2 {
+                throw Skipped(reason: "Çok kareli HEIC desteklenmiyor")
+            }
+        }
         let startSide = o.imageMaxSide > 0 ? min(o.imageMaxSide, longSide) : longSide
 
         func render(_ side: Int) throws -> CGImage {
@@ -53,13 +62,34 @@ enum ImageCompressor {
             hasGainMap = CGImageSourceCopyAuxiliaryDataInfoAtIndex(source, 0, kCGImageAuxiliaryDataTypeISOGainMap) != nil
         }
         let keepHDR = hasGainMap && !keepFormat && (type == .jpeg || type == .heic)
+        var hdrPair: (sdr: CIImage, hdr: CIImage)?
+        if keepHDR, #available(macOS 15, *) {
+            if let sdr = CIImage(contentsOf: src, options: [.applyOrientationProperty: true]),
+               let hdr = CIImage(contentsOf: src, options: [.applyOrientationProperty: true, .expandToHDR: true]) {
+                hdrPair = (sdr, hdr)
+            }
+        }
 
-        func write(_ image: CGImage, quality: Double, name: String) throws -> URL {
-            if keepHDR, let url = try writeHDR(src, side: max(image.width, image.height), type: type, ext: ext,
-                                               quality: quality, stripLocation: o.stripLocation,
-                                               to: dir.appendingPathComponent(name)) {
+        let dpiX = props[kCGImagePropertyDPIWidth] as? Double
+        let dpiY = props[kCGImagePropertyDPIHeight] as? Double
+        let orient = (props[kCGImagePropertyOrientation] as? Int) ?? 1
+        func physFor(_ img: CGImage) -> (UInt32, UInt32)? {
+            guard let dx = dpiX, let dy = dpiY, dx > 0, dy > 0 else { return nil }
+            let scale = Double(max(img.width, img.height)) / Double(longSide)
+            let (ax, ay) = orient >= 5 ? (dy, dx) : (dx, dy)
+            let xPPM = UInt32(max(1, (ax * scale / 0.0254).rounded()))
+            let yPPM = UInt32(max(1, (ay * scale / 0.0254).rounded()))
+            return (xPPM, yPPM)
+        }
+
+        func write(_ image: CGImage?, side: Int, quality: Double, name: String) throws -> URL {
+            if let (sdr, hdr) = hdrPair, #available(macOS 15, *),
+               let url = try writeHDR(sdr: sdr, hdr: hdr, side: side, type: type, ext: ext,
+                                      quality: quality, stripLocation: o.stripLocation,
+                                      to: dir.appendingPathComponent(name)) {
                 return url
             }
+            let cg = try image ?? render(side)
             var meta: [CFString: Any] = [:]
             var keys = [kCGImagePropertyExifDictionary, kCGImagePropertyTIFFDictionary, kCGImagePropertyIPTCDictionary]
             if !o.stripLocation { keys.append(kCGImagePropertyGPSDictionary) }
@@ -71,42 +101,39 @@ enum ImageCompressor {
                 meta[kCGImagePropertyTIFFDictionary] = tiff
             }
             if var exif = meta[kCGImagePropertyExifDictionary] as? [CFString: Any] {
-                exif[kCGImagePropertyExifPixelXDimension] = image.width
-                exif[kCGImagePropertyExifPixelYDimension] = image.height
+                exif[kCGImagePropertyExifPixelXDimension] = cg.width
+                exif[kCGImagePropertyExifPixelYDimension] = cg.height
                 meta[kCGImagePropertyExifDictionary] = exif
             }
             meta[kCGImageDestinationLossyCompressionQuality] = quality
 
             let out = dir.appendingPathComponent(name).appendingPathExtension(ext)
             // Paletli PNG: ekran görüntüsü ve logolarda büyük kazanç; fotoğraf gibi görsellerde quantize nil döner
-            if type == .png, o.pngQuantize, let q = PNGQuantizer.quantize(image),
-               let data = PNGQuantizer.pngData(width: image.width, height: image.height, q) {
+            if type == .png, o.pngQuantize, let q = PNGQuantizer.quantize(cg),
+               let data = PNGQuantizer.pngData(width: cg.width, height: cg.height, q, phys: physFor(cg)) {
                 try data.write(to: out)
                 return out
             }
             guard let dest = CGImageDestinationCreateWithURL(out as CFURL, type.identifier as CFString, 1, nil) else {
                 throw Failure("\(ext.uppercased()) olarak kaydedilemiyor")
             }
-            CGImageDestinationAddImage(dest, image, meta as CFDictionary)
+            CGImageDestinationAddImage(dest, cg, meta as CFDictionary)
             guard CGImageDestinationFinalize(dest) else { throw Failure("Görüntü kaydedilemedi") }
             return out
         }
 
         guard !keepFormat, o.imageMode == .targetSize else {
-            return Produced(url: try write(image, quality: o.imageQuality, name: "out"))
+            return Produced(url: try write(image, side: max(image.width, image.height), quality: o.imageQuality, name: "out"))
         }
-        return try fitToTarget(src, startSide: startSide, image: image, lossy: type != .png, o: o, render: render, write: write)
+        return try fitToTarget(src, startSide: startSide, image: image, lossy: type != .png, o: o, write: write)
     }
 
     private static let ciContext = CIContext()
 
     /// SDR taban + HDR sürüm birlikte ölçeklenip yazılır; gain map yeniden üretilir. Olmazsa nil (SDR yoluna dönülür).
-    private static func writeHDR(_ src: URL, side: Int, type: UTType, ext: String, quality: Double, stripLocation: Bool,
-                                 to stem: URL) throws -> URL? {
-        // HDR ile birlikte yazma (hdrImage seçeneği) macOS 15'te geldi; öncesinde SDR yazılır
-        guard #available(macOS 15, *) else { return nil }
-        guard let sdr = CIImage(contentsOf: src, options: [.applyOrientationProperty: true]),
-              let hdr = CIImage(contentsOf: src, options: [.applyOrientationProperty: true, .expandToHDR: true]) else { return nil }
+    @available(macOS 15, *)
+    private static func writeHDR(sdr: CIImage, hdr: CIImage, side: Int, type: UTType, ext: String,
+                                 quality: Double, stripLocation: Bool, to stem: URL) throws -> URL? {
         let k = Double(side) / Double(max(sdr.extent.width, sdr.extent.height))
         func scaled(_ i: CIImage) -> CIImage {
             k >= 1 ? i : i.applyingFilter("CILanczosScaleTransform", parameters: ["inputScale": k, "inputAspectRatio": 1])
@@ -142,47 +169,53 @@ enum ImageCompressor {
         return out
     }
 
-    /// Hedef boyut: önce kalite ikili aramayla 0,4'e kadar düşürülür (en fazla 4 kodlama), sığmazsa
-    /// kalite 0,4'te kalır ve uzun kenar %15'lik adımlarla küçültülür; toplam en fazla 8 kodlama.
+    /// Hedef boyut: önce kalite ikili aramayla düşürülür (en fazla 4 kodlama), sığmazsa
+    /// kalite tabanda kalır ve alan orantılı adımlarla boyut küçültülür; toplam en fazla 8 kodlama.
     private static func fitToTarget(_ src: URL, startSide: Int, image: CGImage, lossy: Bool, o: Options,
-                                    render: (Int) throws -> CGImage,
-                                    write: (CGImage, Double, String) throws -> URL) throws -> Produced {
+                                    write: (CGImage?, Int, Double, String) throws -> URL) throws -> Produced {
         let target = Double(max(1, o.imageTargetKB)) * 1000
-        if Double(Engine.fileSize(src)) <= target { throw Skipped(reason: "Zaten hedefin altında") }
+        let sourceSize = Engine.fileSize(src)
+        if Double(sourceSize) <= target { throw Skipped(reason: "Zaten hedefin altında") }
 
-        let floor = 0.4
+        let floor = min(0.4, o.imageQuality)
+        let minSide = max(32, min(320, startSide / 2))
         var attempts = 0
-        var fitting: (url: URL, size: Int64, side: Int)?
+        var fitting: (url: URL, size: Int64, side: Int, quality: Double)?
         var smallest: (url: URL, size: Int64, side: Int)?
-        func attempt(_ img: CGImage, _ quality: Double, _ side: Int) throws -> Bool {
+        var lastSize = sourceSize
+        func attempt(_ img: CGImage?, _ quality: Double, _ side: Int) throws -> Bool {
             attempts += 1
-            let url = try write(img, quality, "deneme-\(attempts)")
+            let url = try write(img, side, quality, "deneme-\(attempts)")
             let size = Engine.fileSize(url)
+            lastSize = size
             if smallest == nil || size < smallest!.size { smallest = (url, size, side) }
             guard Double(size) <= target else { return false }
             // Aynı boyutta en yüksek kalite, küçültmede ise ilk sığan (en büyük) boyut kalır
-            if fitting == nil || side > fitting!.side || (side == fitting!.side && size > fitting!.size) {
-                fitting = (url, size, side)
+            if fitting == nil || side > fitting!.side || (side == fitting!.side && quality > fitting!.quality) {
+                fitting = (url, size, side, quality)
             }
             return true
         }
 
         var side = startSide
         let top = max(floor, o.imageQuality)
-        if lossy, try !attempt(image, top, side) {
-            if top > floor, try attempt(image, floor, side) {
+        if lossy {
+            if try !attempt(image, top, side), top > floor, try attempt(image, floor, side) {
                 var lo = floor, hi = top
                 while attempts < 4 {
                     let mid = (lo + hi) / 2
                     if try attempt(image, mid, side) { lo = mid } else { hi = mid }
                 }
             }
-        } else if !lossy {
+        } else {
             _ = try attempt(image, floor, side)
         }
-        while fitting == nil, attempts < 8, side > 32 {
-            side = Int(Double(side) * 0.85)
-            _ = try attempt(try render(side), floor, side)
+        while fitting == nil, attempts < 8, side > minSide {
+            let factor = min(0.85, max(0.45, sqrt(target / Double(max(lastSize, 1))) * 0.92))
+            let nextSide = max(minSide, Int(Double(side) * factor))
+            guard nextSide < side else { break }
+            side = nextSide
+            _ = try attempt(nil, floor, side)
         }
 
         if let fit = fitting {

@@ -74,6 +74,7 @@ struct Options: Codable, Equatable {
     var outputPlace: OutputPlace = .beside
     var outputFolder = ""
     var suffix = "-kucuk"
+    var keepFolderStructure = false
 
     /// Kayıtlı ayarları varsayılanların üstüne uygular; eksik ya da yeni alanlar varsayılanda kalır.
     static func merged(_ overrides: [String: Any], onto base: Options = Options()) -> Options? {
@@ -84,10 +85,68 @@ struct Options: Codable, Equatable {
     }
 
     /// Bir düzey seçildikten sonra ayarlardan biri elle değiştirildi mi
-    var isCustom: Bool { Options.preset(level, keeping: self) != self }
+    var isCustom: Bool {
+        let p = Options.preset(level, keeping: self)
+        return imageMaxSide != p.imageMaxSide
+            || abs(imageQuality - p.imageQuality) > 1e-6
+            || pngQuantize != p.pngQuantize
+            || videoMaxShort != p.videoMaxShort
+            || abs(videoQuality - p.videoQuality) > 1e-6
+            || videoCap30 != p.videoCap30
+            || videoAudioKbps != p.videoAudioKbps
+            || pdfDPI != p.pdfDPI
+            || abs(pdfQuality - p.pdfQuality) > 1e-6
+            || audioKbps != p.audioKbps
+    }
 
     /// Düzey seçicide ve CLI'de görünen ad
     var levelTitle: String { isCustom ? "Özel" : level.title }
+
+    /// Verilen dosya türünün tahminini etkileyen ayarlar değişti mi
+    func affectsEstimate(of kind: Kind, comparedTo other: Options) -> Bool {
+        switch kind {
+        case .image:
+            return imageMaxSide != other.imageMaxSide
+                || abs(imageQuality - other.imageQuality) > 1e-6
+                || imageFormat != other.imageFormat
+                || stripLocation != other.stripLocation
+                || pngQuantize != other.pngQuantize
+                || imageMode != other.imageMode
+                || imageTargetKB != other.imageTargetKB
+        case .video:
+            return videoMaxShort != other.videoMaxShort
+                || videoCodec != other.videoCodec
+                || videoMode != other.videoMode
+                || abs(videoQuality - other.videoQuality) > 1e-6
+                || abs(videoTargetMB - other.videoTargetMB) > 1e-6
+                || videoCap30 != other.videoCap30
+                || videoAudioKbps != other.videoAudioKbps
+                || stripLocation != other.stripLocation
+        case .audio:
+            return audioKbps != other.audioKbps
+                || stripLocation != other.stripLocation
+        case .pdf:
+            return pdfMode != other.pdfMode
+                || pdfDPI != other.pdfDPI
+                || abs(pdfQuality - other.pdfQuality) > 1e-6
+                || pdfGray != other.pdfGray
+                || pdfUseTarget != other.pdfUseTarget
+                || abs(pdfTargetMB - other.pdfTargetMB) > 1e-6
+        case .office:
+            return officeImages != other.officeImages
+                || imageMaxSide != other.imageMaxSide
+                || abs(imageQuality - other.imageQuality) > 1e-6
+                || pngQuantize != other.pngQuantize
+                || stripLocation != other.stripLocation
+        }
+    }
+
+    /// Verilen dosya türünün gerçek küçültme çıktısını etkileyen ayarlar değişti mi
+    func affectsCompression(of kind: Kind, comparedTo other: Options) -> Bool {
+        if affectsEstimate(of: kind, comparedTo: other) { return true }
+        if kind == .pdf { return pdfOCR != other.pdfOCR }
+        return false
+    }
 
     /// Uygulama açılışında kayıtlı ayarları yükler. Sonradan eklenen düzeye bağlı ayarlar
     /// (PNG renk azaltma) kayıtta yoksa kayıtlı düzeyin değerini alır; yoksa düzey "Özel" görünürdü.
@@ -103,13 +162,15 @@ struct Options: Codable, Equatable {
         guard !suffix.isEmpty else { return false }
         if base.hasSuffix(suffix) { return true }
         guard let space = base.lastIndex(of: " "), !base[base.index(after: space)...].isEmpty,
-              base[base.index(after: space)...].allSatisfy(\.isNumber) else { return false }
+              base[base.index(after: space)...].allSatisfy({ $0.isASCII && $0.isNumber }) else { return false }
         return base[..<space].hasSuffix(suffix)
     }
 
     /// Dosya adında sorun çıkaran karakterlerden arındırılmış ek.
     var cleanSuffix: String {
-        suffix.replacingOccurrences(of: "/", with: "-").replacingOccurrences(of: ":", with: "-")
+        suffix.replacingOccurrences(of: "/", with: "-")
+            .replacingOccurrences(of: ":", with: "-")
+            .replacingOccurrences(of: "\0", with: "")
     }
 
     /// Düzeye bağlı değerleri değiştirir; biçim, kodek, kayıt yeri gibi tercihler korunur.
