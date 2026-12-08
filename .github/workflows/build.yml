@@ -1,0 +1,120 @@
+name: Build & Release macOS App
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Toolchain info
+        run: |
+          sw_vers
+          uname -m
+          swiftc --version
+          xcrun --show-sdk-version
+
+      - name: Ensure executable scripts and timeout helper
+        run: |
+          chmod +x build.sh test.sh
+          if ! command -v timeout >/dev/null 2>&1; then
+            mkdir -p "$RUNNER_TEMP/bin"
+            if command -v gtimeout >/dev/null 2>&1; then
+              ln -s "$(command -v gtimeout)" "$RUNNER_TEMP/bin/timeout"
+            else
+              cat > "$RUNNER_TEMP/bin/timeout" <<'EOF'
+          #!/bin/sh
+          exec perl -e 'alarm shift; exec @ARGV' "$@"
+          EOF
+              chmod +x "$RUNNER_TEMP/bin/timeout"
+            fi
+            echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+          fi
+
+      - name: Build universal app bundle
+        shell: zsh {0}
+        run: |
+          mkdir -p "$PWD/dist"
+          ./build.sh --universal --no-install "$PWD/dist/Küçült.app"
+          file "$PWD/dist/Küçült.app/Contents/MacOS/kucult"
+          codesign -dv --verbose=2 "$PWD/dist/Küçült.app"
+
+      - name: Run test suite
+        shell: zsh {0}
+        run: |
+          mkdir -p "$RUNNER_TEMP/kucult-test"
+          if ! KU_TEST_DIR="$RUNNER_TEMP/kucult-test" ./test.sh; then
+            echo "=== derleme.log ==="
+            cat "$RUNNER_TEMP/kucult-test/derleme.log" 2>/dev/null || true
+            echo "=== uret.log ==="
+            cat "$RUNNER_TEMP/kucult-test/uret.log" 2>/dev/null || true
+            echo "=== cli.log (tail) ==="
+            tail -n 200 "$RUNNER_TEMP/kucult-test/cli.log" 2>/dev/null || true
+            exit 1
+          fi
+
+      - name: Package ZIP and DMG
+        shell: zsh {0}
+        run: |
+          ditto -c -k --sequesterRsrc --keepParent "$PWD/dist/Küçült.app" "$PWD/dist/Kucult-macOS-universal.zip"
+          STAGE="$RUNNER_TEMP/dmg-stage"
+          rm -rf "$STAGE"
+          mkdir -p "$STAGE"
+          ditto "$PWD/dist/Küçült.app" "$STAGE/Küçült.app"
+          ln -s /Applications "$STAGE/Applications"
+          hdiutil create -volname "Küçült" -srcfolder "$STAGE" -ov -format UDZO "$PWD/dist/Kucult-macOS-universal.dmg"
+          ls -lh "$PWD/dist/"
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: Kucult-macOS-universal
+          path: |
+            dist/Kucult-macOS-universal.dmg
+            dist/Kucult-macOS-universal.zip
+
+      - name: Publish GitHub Release
+        if: github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="v1.0.0"
+          cat > "$RUNNER_TEMP/release-notes.md" <<'EOF'
+          ## Küçült (macOS 14.0+ Universal — Apple Silicon & Intel)
+
+          ### Kurulum
+          1. **`Kucult-macOS-universal.dmg`** dosyasını indirin ve çift tıklayın.
+          2. **Küçült.app** uygulamasını **Applications** klasörüne sürükleyin.
+          3. Uygulama ad-hoc imzalı olduğu için macOS ilk açılışta güvenlik/hasarlı uyarısı verirse Terminal'de bir kez çalıştırın:
+             ```zsh
+             xattr -cr /Applications/Küçült.app
+             open -a "Küçült"
+             ```
+
+          *(Alternatif olarak `Kucult-macOS-universal.zip` dosyasını indirip çıkararak `Küçült.app`'i `/Applications` klasörüne taşıyabilirsiniz.)*
+          EOF
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" \
+              "$PWD/dist/Kucult-macOS-universal.dmg" \
+              "$PWD/dist/Kucult-macOS-universal.zip" \
+              --clobber
+            gh release edit "$TAG" --title "Küçült v1.0.0 (macOS Universal)" --notes-file "$RUNNER_TEMP/release-notes.md"
+          else
+            gh release create "$TAG" \
+              "$PWD/dist/Kucult-macOS-universal.dmg" \
+              "$PWD/dist/Kucult-macOS-universal.zip" \
+              --title "Küçült v1.0.0 (macOS Universal)" \
+              --notes-file "$RUNNER_TEMP/release-notes.md"
+          fi
