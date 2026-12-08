@@ -4,6 +4,12 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      run_full_test_sh:
+        description: "Run full local test.sh (includes GUI snapshot & long video tests)"
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -26,44 +32,111 @@ jobs:
           swiftc --version
           xcrun --show-sdk-version
 
-      - name: Ensure executable scripts and timeout helper
-        run: |
-          chmod +x build.sh test.sh
-          if ! command -v timeout >/dev/null 2>&1; then
-            mkdir -p "$RUNNER_TEMP/bin"
-            if command -v gtimeout >/dev/null 2>&1; then
-              ln -s "$(command -v gtimeout)" "$RUNNER_TEMP/bin/timeout"
-            else
-              cat > "$RUNNER_TEMP/bin/timeout" <<'EOF'
-          #!/bin/sh
-          exec perl -e 'alarm shift; exec @ARGV' "$@"
-          EOF
-              chmod +x "$RUNNER_TEMP/bin/timeout"
-            fi
-            echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
-          fi
-
       - name: Build universal app bundle
         shell: zsh {0}
         run: |
+          chmod +x build.sh test.sh
           mkdir -p "$PWD/dist"
           ./build.sh --universal --no-install "$PWD/dist/Küçült.app"
           file "$PWD/dist/Küçült.app/Contents/MacOS/kucult"
           codesign -dv --verbose=2 "$PWD/dist/Küçült.app"
 
-      - name: Run test suite
+      - name: Verify test hooks and test tools compile
+        shell: zsh {0}
+        run: |
+          mkdir -p "$RUNNER_TEMP/ci-test"
+          ./build.sh --test --no-install "$RUNNER_TEMP/ci-test/Küçült-test.app"
+          swiftc -O tests/uret.swift -o "$RUNNER_TEMP/ci-test/uret"
+          swiftc -O tests/incele.swift -o "$RUNNER_TEMP/ci-test/incele"
+
+      - name: Run CI end-to-end CLI smoke tests
+        shell: zsh {0}
+        run: |
+          set -eu
+          T="$RUNNER_TEMP/ci-test"
+          KU="$PWD/dist/Küçült.app/Contents/MacOS/kucult"
+          URET="$T/uret"
+          INCELE="$T/incele"
+          W="$T/work"
+          rm -rf "$W"
+          mkdir -p "$W"
+          "$URET" "$W" \
+            foto.jpg opak.png saydam.png p3.png degrade.png dpi.png genis.png \
+            belge.docx imzali.docx sifreli.docx \
+            tarama.pdf duz.pdf imzali.pdf imzali-ic.pdf bos-imza.pdf null-imza.pdf kisitli.pdf sifreli.pdf \
+            ses.wav iphone.mov
+
+          cd "$W"
+          incele() { "$INCELE" "$1" | tr ' ' '\n' | grep "^$2=" | cut -d= -f2-; }
+          boyut() { stat -f%z "$1"; }
+
+          echo "--- CLI arg validation ---"
+          rc=0
+          "$KU" --cli --level >/dev/null 2>&1 || rc=$?
+          [[ $rc -eq 2 ]]
+          [[ $("$KU" --cli --tanimla --level guclu) == "duzey=Güçlü" ]]
+          [[ $("$KU" --cli --tanimla --opts '{"imageQuality":0.9}') == "duzey=Özel" ]]
+
+          echo "--- Images & PNG quantizer ---"
+          ln -sf foto.jpg foto-bag.jpg
+          "$KU" --cli foto.jpg foto-bag.jpg opak.png saydam.png p3.png dpi.png > img.out
+          cat img.out
+          grep -q $'^TAMAM\tfoto.jpg' img.out
+          grep -q $'^TAMAM\tfoto-bag.jpg' img.out
+          [[ $(incele opak-kucuk.png palette) == 1 ]]
+          [[ $(incele saydam-kucuk.png trns) == 1 ]]
+          [[ $(incele p3-kucuk.png palette) == 1 && $(incele p3-kucuk.png iccp) == 1 ]]
+          [[ $(incele dpi-kucuk.png palette) == 1 && $(incele dpi-kucuk.png phys) == 1 ]]
+          "$KU" --cli --opts '{"imageMaxSide":1600}' degrade.png > deg.out
+          cat deg.out
+          [[ -f degrade-kucuk.png && $(incele degrade-kucuk.png palette) == 0 ]]
+          "$KU" --cli --opts '{"imageMaxSide":0}' genis.png > genis.out
+          cat genis.out
+          [[ $(incele genis-kucuk.png palette) == 1 ]]
+
+          echo "--- Office ---"
+          "$KU" --cli belge.docx imzali.docx sifreli.docx > off.out
+          cat off.out
+          grep -q $'^TAMAM\tbelge.docx' off.out
+          unzip -tq belge-kucuk.docx
+          grep -q $'^ATLANDI\timzali.docx\tİmzalı Office belgesi' off.out
+          grep -q $'^ATLANDI\tsifreli.docx\tŞifreli Office belgesi' off.out
+
+          echo "--- PDF ---"
+          "$KU" --cli tarama.pdf imzali.pdf imzali-ic.pdf bos-imza.pdf null-imza.pdf kisitli.pdf sifreli.pdf > pdf.out
+          cat pdf.out
+          [[ $(incele tarama-kucuk.pdf pages) == 3 ]]
+          grep -q $'^ATLANDI\timzali.pdf\tİmzalı belge' pdf.out
+          grep -q $'^ATLANDI\timzali-ic.pdf\tİmzalı belge' pdf.out
+          grep -q $'^TAMAM\tbos-imza.pdf' pdf.out
+          grep -q $'^TAMAM\tnull-imza.pdf' pdf.out
+          grep -q $'^ATLANDI\tkisitli.pdf\tKısıtlı belge atlandı' pdf.out
+          grep -q $'^ATLANDI\tsifreli.pdf\tŞifreli belge atlandı' pdf.out
+          HEDEF_MB=$(LC_ALL=C awk "BEGIN {printf \"%.2f\", $(boyut duz.pdf) * 0.95 / 1000000}")
+          "$KU" --cli --opts "{\"pdfUseTarget\":true,\"pdfTargetMB\":$HEDEF_MB,\"pdfDPI\":200,\"suffix\":\"-yakin\"}" duz.pdf > pdf2.out
+          cat pdf2.out
+          grep -q $'^TAMAM\tduz.pdf' pdf2.out
+
+          echo "--- Audio & Video ---"
+          "$KU" --cli ses.wav iphone.mov > media.out
+          cat media.out
+          [[ -f ses-kucuk.m4a ]]
+          grep -q $'^TAMAM\tiphone.mov' media.out
+          ! grep -q $'^TAMAM\tiphone.mov.*not:' media.out
+
+          echo "--- Estimate ---"
+          "$KU" --cli --tahmin foto.jpg duz.pdf belge.docx > est.out
+          cat est.out
+          grep -q $'^TAHMIN\tfoto.jpg\t[0-9]' est.out
+          grep -q $'^TAHMIN\tduz.pdf\t[0-9]' est.out
+          grep -q $'^TAHMIN\tbelge.docx\t[0-9]' est.out
+
+      - name: Run full test.sh (optional manual dispatch)
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.run_full_test_sh }}
         shell: zsh {0}
         run: |
           mkdir -p "$RUNNER_TEMP/kucult-test"
-          if ! KU_TEST_DIR="$RUNNER_TEMP/kucult-test" ./test.sh; then
-            echo "=== derleme.log ==="
-            cat "$RUNNER_TEMP/kucult-test/derleme.log" 2>/dev/null || true
-            echo "=== uret.log ==="
-            cat "$RUNNER_TEMP/kucult-test/uret.log" 2>/dev/null || true
-            echo "=== cli.log (tail) ==="
-            tail -n 200 "$RUNNER_TEMP/kucult-test/cli.log" 2>/dev/null || true
-            exit 1
-          fi
+          KU_TEST_DIR="$RUNNER_TEMP/kucult-test" ./test.sh
 
       - name: Package ZIP and DMG
         shell: zsh {0}
